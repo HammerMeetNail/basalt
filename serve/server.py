@@ -37,7 +37,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
-from serve.handler import Server, serve  # noqa: E402
+from serve.handler import Server, listen_socket, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
                             exposed_without_key, lan_addresses, origins_of)
 from serve.router import Router  # noqa: E402
@@ -394,6 +394,13 @@ def main() -> int:
     sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
                               TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
+    listen = None
+    if a.listen_fd is not None:                         # a socket passed in: its address replaces --host and --port
+        try:
+            listen = listen_socket(a.listen_fd)
+        except ValueError as e:
+            fail(str(e))
+        a.host, a.port = listen.getsockname()[:2]
     problems = model_file_problems(settings)
     for line in problems:
         print(f"[server] error: {line}", file=sys.stderr)
@@ -408,10 +415,11 @@ def main() -> int:
         image_sources = image_sources_of(a.image_url_host, a.image_dir, a.image_remote_only)
     except ValueError as e:
         fail(str(e))
-    try:                                                # fail fast if the port is taken
-        Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError:
-        fail(f"port {a.port} is in use (--port N)")
+    if listen is None:                                  # fail fast if the port is taken
+        try:
+            Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
+        except OSError:
+            fail(f"port {a.port} is in use (--port N)")
     width = max(len(c.get("model_name") or "") for c in cfgs) + 1
     shared = [x for x in cfgs[0].get("items", []) if all(x in c.get("items", []) for c in cfgs[1:])] if multi else []
     line, shared_sleep = shared_line(shared, [m[0].idle_sleep for m in settings])
@@ -486,7 +494,7 @@ def main() -> int:
                     print(tagged("totals", f"reset {s.model}, previous saved to {prev}"), flush=True)
             s.totals_path = tp
             s.load_totals(pricing_cli)
-    httpd = serve(router, host=a.host, port=a.port)
+    httpd = serve(router, host=a.host, port=a.port, sock=listen)
     here = url_host(a.host)
 
     def announcer(s: Service, m):
@@ -522,7 +530,7 @@ def main() -> int:
 
     # the one place the addresses and the APIs are printed: the server listens before the model loads
     print(tagged("ready", f"http://{here}:{a.port}/v1  openai+anthropic  stats http://{here}:{a.port}/"
-                 + (" api-key=on" if svc.api_key else "")), flush=True)
+                 + (" api-key=on" if svc.api_key else "") + (f" listen-fd={a.listen_fd}" if listen else "")), flush=True)
     if a.mock_engine:
         for s in services:
             s.on_loaded()
