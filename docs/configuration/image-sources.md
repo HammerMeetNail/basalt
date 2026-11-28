@@ -12,6 +12,9 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
 Videos follow the same rules, with 1 GiB per video and per request.
 
+A JPEG (for its orientation tag) and a picture in a format the engine doesn't decode itself are read in the
+[parser sandbox](documents.md#the-parser-sandbox) first; PNG, BMP and GIF go straight to the engine.
+
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.
 
