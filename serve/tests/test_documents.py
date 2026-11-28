@@ -140,8 +140,8 @@ class PdfText(unittest.TestCase):
             '<document name="document" pages="2">\n<context>from the design review</context>\n[page 1]'))
 
     def test_a_resent_document_is_parsed_once(self):
-        import pypdf
-        with mock.patch.object(pypdf, "PdfReader", wraps=pypdf.PdfReader) as reader:
+        from serve.util import sandbox
+        with mock.patch.object(sandbox, "read_pdf", wraps=sandbox.read_pdf) as reader:
             first = documents.expand_documents([anthropic_doc(PAPER)])
             again = documents.expand_documents([anthropic_doc(PAPER, title="other.pdf")])
         self.assertEqual(reader.call_count, 1)

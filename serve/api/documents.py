@@ -2,7 +2,8 @@
 parts become the text and image items every API's content is made of. A PDF gives its text layer page by page; a page
 with little or no text gives its main embedded image (a scan, a slide's picture) to the vision encoder too. Plain-text documents
 give their text. Reading the same bytes again is a cache hit, so a document resent on every turn of a conversation
-renders the same prompt and costs no second parse."""
+renders the same prompt and costs no second parse. PDF and Office files are parsed in serve.util.sandbox's child, never
+in the server."""
 from __future__ import annotations
 
 import base64
@@ -21,6 +22,7 @@ from collections import OrderedDict
 from xml.etree import ElementTree
 
 from serve.engine.image_source import ImageRefused, ImageSources, load_image
+from serve.util import sandbox
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -222,7 +224,7 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
                 _cache.move_to_end(key)
         if hit is None:
             with _parses:
-                hit = _read_pdf(data, name, want)
+                hit = sandbox.read_pdf(data, name, want)
             with _cache_lock:
                 _cache[key] = hit
                 while len(_cache) > _CACHE_ENTRIES:
@@ -231,9 +233,10 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
         return _framed(name, pages, read, context, items)
     if want is not None:
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
-    office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
+    office = sandbox.read_office(data, name) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") \
+        else None
     if office:
-        body, count = _read_office(data, name, office)
+        body, count = office
         return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")

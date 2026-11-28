@@ -17,6 +17,7 @@ from typing import NamedTuple
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
+from serve.util import sandbox
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -247,13 +248,13 @@ class Vision:
     def normalize(data: bytes) -> bytes:
         """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
         other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
-        pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
-        jpeg = data[:3] == b"\xff\xd8\xff"
-        if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
-                data[:6] in (b"GIF87a", b"GIF89a"):
+        pixels are loaded; the decoder enforces the same budget for the formats it reads itself. Pillow runs only in
+        serve.util.sandbox's child: the JPEG orientation check and every conversion."""
+        if data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or data[:6] in (b"GIF87a", b"GIF89a"):
             return data
         with _decodes:
-            return Vision._converted(data)
+            out = sandbox.normalize_image(data)
+        return data if out is None else out
 
     @staticmethod
     def _converted(data: bytes) -> bytes:
