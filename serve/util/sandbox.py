@@ -1,11 +1,12 @@
 """Untrusted documents and pictures are read in a child process that can reach nothing worth taking.
 
 The child is this Python, isolated (-I), started with only its three pipes open. Before it imports Pillow, pypdf or
-the readers that use them, it confines itself: Landlock leaves it read access to the Python files and serve/ alone (no
-API key, conversations, config, model, GPU or /proc), no TCP, and no signals or tracing outside its own domain; rlimits
-cap its memory, CPU time and files, and stop it starting any process or thread. It answers with a length-prefixed JSON
-header and a byte tail, never pickle, and the server checks every value before it uses one. Where the jail can't be
-built (another OS, a kernel without Landlock 6), these inputs are refused rather than read in the server."""
+the readers that use them, it confines itself: Landlock leaves it read access to /usr, the Python files and serve/
+alone (no API key, conversations, config, model, GPU or /proc), no exec, no TCP, and no signals or tracing outside its
+own domain; rlimits cap its memory, CPU time and files, and stop it starting any process or thread. Landlock doesn't
+cover UDP or named UNIX sockets. It answers with a length-prefixed JSON header and a byte tail, never pickle, and the
+server checks every value before it uses one. Where the jail can't be built (another OS, a kernel without Landlock 6,
+a Python without POSIX_SPAWN_CLOSEFROM), these inputs are refused rather than read in the server."""
 from __future__ import annotations
 
 import hashlib
@@ -213,8 +214,9 @@ def status() -> str:
                 print(f"[server] error: sandbox: off, {_state['why']}: documents and pictures other than PNG, BMP and "
                       "GIF are refused", flush=True)
             elif not _state["why"]:
-                print(f"[server] sandbox: on: documents and pictures are read in a child with Python's files alone, no "
-                      f"network, processes or signals, at most {lim['mem'] >> 30} GiB and {lim['wall']} s", flush=True)
+                print(f"[server] sandbox: on: documents and pictures are read in a child that reads only /usr, Python "
+                      f"and serve/, with no TCP, processes or signals, at most {lim['mem'] >> 30} GiB and "
+                      f"{lim['wall']} s", flush=True)
         return _state["why"]
 
 
