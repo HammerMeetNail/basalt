@@ -5,14 +5,20 @@
 #include "basalt/platform/file.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <system_error>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #include <direct.h>   // _wchdir, _wfullpath
 #include <fcntl.h>    // _O_RDONLY, _O_BINARY
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
+#include <sys/stat.h>  // _S_IREAD, _S_IWRITE
+#include <mutex>
+#include <unordered_set>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/stat.h>  // ::stat
@@ -36,9 +42,22 @@ std::wstring to_wide(const std::string& utf8) {
     return w;
 }
 
-namespace {
-/// The way back, for a path the OS names (its own module path, a resolved path, the temp directory). An empty
-/// result means the name could not be read or is not representable.
+std::wstring to_wide_path(const std::string& utf8) {
+    std::wstring w = to_wide(utf8);
+    // MAX_PATH less the 12 characters a directory keeps for an 8.3 name: the longest path every plain call accepts.
+    if (w.size() < MAX_PATH - 12 || w.rfind(L"\\\\?\\", 0) == 0 || w.rfind(L"\\\\.\\", 0) == 0) return w;
+    // The prefixed form is taken literally: no `/` to `\` conversion and no `.` or `..` resolution, so the full
+    // path is spelled out first.
+    const DWORD n = GetFullPathNameW(w.c_str(), 0, nullptr, nullptr);
+    if (n == 0) return w;
+    std::wstring full((size_t) n, L'\0');
+    const DWORD got = GetFullPathNameW(w.c_str(), n, &full[0], nullptr);
+    if (got == 0 || got >= n) return w;
+    full.resize(got);
+    if (full.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + full.substr(2);   // \\server\share\...
+    return L"\\\\?\\" + full;
+}
+
 std::string to_utf8(const wchar_t* w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 0) return std::string();
@@ -46,6 +65,20 @@ std::string to_utf8(const wchar_t* w) {
     WideCharToMultiByte(CP_UTF8, 0, w, -1, &s[0], n, nullptr, nullptr);
     s.pop_back();
     return s;
+}
+
+namespace {
+std::mutex direct_mu;
+std::unordered_set<int> direct_fds;
+
+/// The CRT owns the handle once it has a descriptor. Reads on these handles each use their own event and offset.
+int direct_descriptor(HANDLE h) {
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
+    if (fd < 0) { CloseHandle(h); return -1; }
+    std::lock_guard<std::mutex> lock(direct_mu);
+    direct_fds.insert(fd);
+    return fd;
 }
 
 /// This thread's handle for reading `fd`, valid until the read that asked for it is done. A handle opened without
@@ -66,15 +99,20 @@ HANDLE read_handle(HANDLE cur) {
 }  // namespace
 
 std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
-    return _wfopen(to_wide(path).c_str(), to_wide(mode).c_str());
+    return _wfopen(to_wide_path(path).c_str(), to_wide(mode).c_str());
 }
 
 int open_fd_utf8(const std::string& path) {
-    return _wopen(to_wide(path).c_str(), _O_RDONLY | _O_BINARY);
+    return _wopen(to_wide_path(path).c_str(), _O_RDONLY | _O_BINARY);
 }
 
 void close_fd(int fd) {
-    if (fd >= 0) _close(fd);
+    if (fd < 0) return;
+    {
+        std::lock_guard<std::mutex> lock(direct_mu);
+        direct_fds.erase(fd);
+    }
+    _close(fd);
 }
 
 bool absolute_path(const std::string& path, std::string& out) {
@@ -92,7 +130,7 @@ int set_working_dir(const std::string& path) {
 
 bool path_executable(const std::string& path) {
     // The mode asks only that the file exist: there is no executable bit to test here.
-    return _waccess(to_wide(path).c_str(), 0) == 0;
+    return _waccess(to_wide_path(path).c_str(), 0) == 0;
 }
 
 std::string module_path() {
@@ -118,37 +156,46 @@ std::string temp_dir() {
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
+    bool direct = false;
+    {
+        std::lock_guard<std::mutex> lock(direct_mu);
+        direct = direct_fds.count(fd) != 0;
+    }
     const HANDLE shared = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    const HANDLE h = read_handle(shared);
+    const HANDLE h = direct ? shared : read_handle(shared);
     if (h == INVALID_HANDLE_VALUE) return -1;
     const DWORD want = (DWORD) (n < (size_t) (1ull << 30) ? n : (size_t) (1ull << 30));
     OVERLAPPED ov{};
     ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
     ov.OffsetHigh = (DWORD) (off >> 32);
+    if (direct) {
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (ov.hEvent == nullptr) return -1;
+    }
+    struct Close {
+        HANDLE own, event;
+        ~Close() {
+            if (event != nullptr) CloseHandle(event);
+            if (own != INVALID_HANDLE_VALUE) CloseHandle(own);
+        }
+    } close{h != shared ? h : INVALID_HANDLE_VALUE, ov.hEvent};
     DWORD got = 0;
     if (!ReadFile(h, dst, want, &got, &ov)) {
-        // A read that ran into the end of the file reports the bytes it did get as an error, so `got` stands.
-        // ERROR_IO_PENDING means the handle is an overlapped one: this thread has no other read outstanding on it,
-        // so waiting for that request is the whole of what a synchronous read would have done.
         const DWORD e = GetLastError();
         if (e == ERROR_IO_PENDING) {
             got = 0;
-            if (!GetOverlappedResult(h, &ov, &got, TRUE) && GetLastError() != ERROR_HANDLE_EOF) {
-                if (h != shared) CloseHandle(h);
+            if (!GetOverlappedResult(h, &ov, &got, TRUE) && GetLastError() != ERROR_HANDLE_EOF)
                 return -1;
-            }
         } else if (e != ERROR_HANDLE_EOF) {
-            if (h != shared) CloseHandle(h);
             return -1;
         }
     }
-    if (h != shared) CloseHandle(h);   // the read is done: the file is no longer this call's to hold open
     return (int64_t) got;
 }
 
 bool file_size(const std::string& path, uint64_t& out) {
     WIN32_FILE_ATTRIBUTE_DATA d{};
-    if (!GetFileAttributesExW(to_wide(path).c_str(), GetFileExInfoStandard, &d)) return false;
+    if (!GetFileAttributesExW(to_wide_path(path).c_str(), GetFileExInfoStandard, &d)) return false;
     if (d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return false;   // stat's S_ISREG, in the form Windows gives
     ULARGE_INTEGER sz;
     sz.HighPart = d.nFileSizeHigh;
@@ -172,19 +219,66 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
 }
 
 int open_unbuffered(int fd) {
-    // No unbuffered descriptor on this platform. A handle that bypasses the cache is opened by path with
-    // FILE_FLAG_NO_BUFFERING, and every read through it has to line up with the volume's sector size; what this call
-    // is given is a descriptor, and a name is not recoverable from it. The caller that gets -1 reads the same bytes
-    // through its mapping, which is the file cache doing the copy the unbuffered read would have saved.
-    (void) fd;
-    return -1;
+    if (fd < 0) return -1;
+    const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    return direct_descriptor(ReOpenFile(original, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED));
 }
 
 int open_unbuffered(const std::string& path) {
-    // The same answer for the path form: those ranges are read through the file cache here, so a caller that gets -1
-    // opens the file ordinarily and the bytes arrive by the cached route.
+    return direct_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
+}
+
+int open_write_utf8(const std::string& path) {
+    return _wopen(to_wide_path(path).c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+}
+
+int open_write_unbuffered(const std::string& path) {
+    // As for reads: a caller that gets -1 writes through the file cache.
     (void) path;
     return -1;
+}
+
+bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {
+    if (fd < 0) return false;
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const uint8_t* p = (const uint8_t*) src;
+    while (n > 0) {
+        const DWORD want = (DWORD) (n < (1ull << 30) ? n : (1ull << 30));
+        OVERLAPPED ov{};
+        ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
+        ov.OffsetHigh = (DWORD) (off >> 32);
+        DWORD put = 0;
+        if (!WriteFile(h, p, want, &put, &ov)) {
+            if (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(h, &ov, &put, TRUE)) return false;
+        }
+        if (put == 0) return false;
+        p += put;
+        off += put;
+        n -= put;
+    }
+    return true;
+}
+
+bool sync_fd(int fd) {
+    if (fd < 0) return false;
+    const HANDLE h = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+    return h != INVALID_HANDLE_VALUE && FlushFileBuffers(h) != 0;
+}
+
+namespace {
+std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(to_wide_path(utf8)); }
+std::string fs_name(const std::filesystem::path& p) { return to_utf8(p.filename().wstring().c_str()); }
+}  // namespace
+
+bool make_dirs(const std::string& path) {
+    // the new directories take the parent's inherited access list
+    std::error_code ec;
+    std::filesystem::create_directories(fs_path(path), ec);
+    return std::filesystem::is_directory(fs_path(path), ec);
 }
 
 #else
@@ -268,7 +362,102 @@ int open_unbuffered(const std::string& path) {
     return ::open(path.c_str(), O_RDONLY | O_DIRECT);
 }
 
+int open_write_utf8(const std::string& path) {
+    return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+}
+
+int open_write_unbuffered(const std::string& path) {
+    // A file system that refuses the flag answers -1, and the caller writes through the cache.
+    return ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_DIRECT, 0600);
+}
+
+bool pwrite_all(int fd, const void* src, uint64_t n, uint64_t off) {
+    const uint8_t* p = (const uint8_t*) src;
+    while (n > 0) {
+        const ssize_t put = ::pwrite(fd, p, (size_t) (n < (1ull << 30) ? n : (1ull << 30)), (off_t) off);
+        if (put <= 0) {
+            if (put < 0 && errno == EINTR) continue;
+            return false;
+        }
+        p += put;
+        off += (uint64_t) put;
+        n -= (uint64_t) put;
+    }
+    return true;
+}
+
+bool sync_fd(int fd) {
+    return ::fdatasync(fd) == 0;
+}
+
+namespace {
+std::filesystem::path fs_path(const std::string& utf8) { return std::filesystem::path(utf8); }
+std::string fs_name(const std::filesystem::path& p) { return p.filename().string(); }
+}  // namespace
+
+bool make_dirs(const std::string& path) {
+    // each missing directory is made owner-only; existing ones keep their mode
+    std::error_code ec;
+    std::filesystem::path cur;
+    for (const auto& part : fs_path(path)) {
+        cur /= part;
+        if (std::filesystem::is_directory(cur, ec)) continue;
+        if (::mkdir(cur.c_str(), 0700) != 0 && errno != EEXIST) return false;
+    }
+    return std::filesystem::is_directory(fs_path(path), ec);
+}
+
 #endif
+
+bool list_files(const std::string& dir, std::vector<DirFile>& out) {
+    out.clear();
+    std::error_code ec;
+    std::filesystem::directory_iterator it(fs_path(dir), ec), end;
+    if (ec) return false;
+    for (; it != end; it.increment(ec)) {
+        if (ec) return false;
+        std::error_code fe;
+        if (!it->is_regular_file(fe) || fe) continue;
+        DirFile f;
+        f.name = fs_name(it->path());
+        f.bytes = (uint64_t) it->file_size(fe);
+        if (fe) continue;
+        const auto t = it->last_write_time(fe);
+        if (fe) continue;
+        f.mtime = (int64_t) std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+        out.push_back(std::move(f));
+    }
+    return true;
+}
+
+bool rename_replace(const std::string& from, const std::string& to) {
+    std::error_code ec;
+    std::filesystem::rename(fs_path(from), fs_path(to), ec);
+    return !ec;
+}
+
+bool remove_file(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::remove(fs_path(path), ec);
+    return !std::filesystem::exists(fs_path(path), ec);
+}
+
+bool touch_file(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::last_write_time(fs_path(path), std::filesystem::file_time_type::clock::now(), ec);
+    return !ec;
+}
+
+int64_t file_time_now() {
+    return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
+               std::filesystem::file_time_type::clock::now().time_since_epoch()).count();
+}
+
+uint64_t disk_free_bytes(const std::string& path) {
+    std::error_code ec;
+    const auto s = std::filesystem::space(fs_path(path), ec);
+    return ec ? 0 : (uint64_t) s.available;
+}
 
 bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
     uint8_t* p = (uint8_t*) dst;
@@ -286,6 +475,16 @@ bool pread_all(int fd, void* dst, uint64_t n, uint64_t off) {
         n -= (uint64_t) got;
     }
     return true;
+}
+
+std::string install_root() {
+    std::string dir = module_path();
+    for (int up = 0; up < 2; ++up) {   // the executable's name, then its directory
+        const size_t cut = dir.find_last_of("/\\");
+        if (cut == std::string::npos || cut == 0) return std::string();
+        dir.resize(cut);
+    }
+    return dir;
 }
 
 }  // namespace basalt::platform

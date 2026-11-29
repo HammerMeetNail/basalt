@@ -1,4 +1,5 @@
 // src/program/grammar/json_schema.cpp - JSON schema -> SchemaNode tree. See schema_internal.hpp.
+#include <cerrno>
 #include <climits>
 #include <cmath>
 #include <stdexcept>
@@ -44,13 +45,50 @@ class Builder {
         return (int) value->as_int();
     }
 
-    // a fractional bound is rounded inwards, towards the integers it still admits
-    static int64_t get_bound(const JsonValue& schema, const std::string& key, const std::string& path, bool round_up) {
+    enum class Side { Below, Inside, Above };
+
+    // a bound as an integer (a fractional one rounded up or down) and where it lies against the int64 range
+    static Side read_bound(const JsonValue& schema, const std::string& key, const std::string& path, bool round_up, int64_t& out) {
         const JsonValue& value = *schema.get(key);
-        if (value.is_integer()) return value.as_int();
         if (value.type != Type::Number) fail(path, key + " must be a number");
-        double d = value.as_double();
-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
+        if (value.is_integer()) {
+            errno = 0;
+            const long long v = std::strtoll(value.s.c_str(), nullptr, 10);
+            if (errno == ERANGE) return value.s[0] == '-' ? Side::Below : Side::Above;
+            out = v;
+            return Side::Inside;
+        }
+        const double d = round_up ? std::ceil(value.as_double()) : std::floor(value.as_double());
+        // out-of-range doubles are placed, never cast: a cast would be undefined
+        if (!(d >= -0x1p63)) return Side::Below;
+        if (!(d < 0x1p63)) return Side::Above;
+        out = (int64_t) d;
+        return Side::Inside;
+    }
+
+    // the smallest int64 a lower bound admits: INT64_MIN when it admits all of them, `none` when it admits none
+    static int64_t lower_limit(const JsonValue& schema, const std::string& key, const std::string& path, bool exclusive, bool& none) {
+        int64_t v = INT64_MIN;
+        // inclusive: the next integer up; exclusive: the integer at or below the bound, then one past it
+        const Side side = read_bound(schema, key, path, /* round_up */ !exclusive, v);
+        if (side == Side::Below) return INT64_MIN;
+        if (side == Side::Above || (exclusive && v == INT64_MAX)) {
+            none = true;
+            return INT64_MAX;
+        }
+        return exclusive ? v + 1 : v;
+    }
+
+    // the largest int64 an upper bound admits: INT64_MAX when it admits all of them, `none` when it admits none
+    static int64_t upper_limit(const JsonValue& schema, const std::string& key, const std::string& path, bool exclusive, bool& none) {
+        int64_t v = INT64_MAX;
+        const Side side = read_bound(schema, key, path, /* round_up */ exclusive, v);
+        if (side == Side::Above) return INT64_MAX;
+        if (side == Side::Below || (exclusive && v == INT64_MIN)) {
+            none = true;
+            return INT64_MIN;
+        }
+        return exclusive ? v - 1 : v;
     }
 
     static SchemaNode::Format get_format(const JsonValue& schema, const std::string& path) {
@@ -92,6 +130,18 @@ class Builder {
         return *target;
     }
 
+    // the schema `false` (also through $ref links): no value satisfies it
+    bool is_never(const JsonValue& schema) {
+        const JsonValue* cur = &schema;
+        for (int guard = 0; guard < 32; ++guard) {
+            if (cur->type == Type::Bool) return !cur->b;
+            const JsonValue* ref = cur->type == Type::Object ? cur->get("$ref") : nullptr;
+            if (!ref || ref->type != Type::String || ref->s.compare(0, 2, "#/") != 0) return false;
+            cur = &resolve_ref(ref->s, "#");
+        }
+        return false;
+    }
+
     SchemaPtr build_ref(const JsonValue& value, const std::string& path) {
         if (value.type != Type::String) fail(path, "$ref must be a string");
         const std::string& ref = value.s;
@@ -117,8 +167,12 @@ class Builder {
         node->kind = kind;
         size_t i = 0;
         for (const auto& alt : alts.items) {
-            node->children.push_back(build_node(alt, path + "/" + std::to_string(i++)));
+            const std::string alt_path = path + "/" + std::to_string(i++);
+            // an alternative that is `false` never matches; for allOf it makes the whole schema unsatisfiable
+            if (kind == SchemaNode::AnyOf && is_never(alt)) continue;
+            node->children.push_back(build_node(alt, alt_path));
         }
+        if (node->children.empty()) fail(path, "every alternative is the schema false, no value is valid");
         return node;
     }
 
@@ -138,10 +192,17 @@ class Builder {
         if (const JsonValue* properties = schema.get("properties")) {
             if (properties->type != Type::Object) fail(path, "properties must be an object");
             for (const auto& kv : properties->members) {
+                const std::string prop_path = path + "/properties/" + kv.first;
+                const bool is_required = required.count(kv.first) > 0;
+                if (is_never(kv.second)) {
+                    // an optional property that no value satisfies is never written
+                    if (is_required) fail(prop_path, "required property " + kv.first + " has the schema false, no value is valid");
+                    continue;
+                }
                 SchemaProperty prop;
                 prop.name = kv.first;
-                prop.schema = build_node(kv.second, path + "/properties/" + kv.first);
-                prop.required = required.count(kv.first) > 0;
+                prop.schema = build_node(kv.second, prop_path);
+                prop.required = is_required;
                 node->properties.push_back(std::move(prop));
             }
         }
@@ -166,16 +227,28 @@ class Builder {
         node->kind = SchemaNode::Array;
         if (schema.contains("items") || schema.contains("prefixItems")) {
             // "items" wins when both are present; as in the converter, a schema instead of an array is the item schema
-            const std::string key = schema.contains("items") ? "items" : "prefixItems";
+            // "items": false after "prefixItems" only closes the tuple, which is already exact
+            const JsonValue* pre = schema.get("prefixItems");
+            const bool closed_tuple = pre && pre->type == Type::Array && schema.contains("items") && is_never(*schema.get("items"));
+            const std::string key = schema.contains("items") && !closed_tuple ? "items" : "prefixItems";
             const JsonValue& items = *schema.get(key);
             if (items.type == Type::Array) {
                 auto tuple = std::make_unique<SchemaNode>();
                 tuple->kind = SchemaNode::Tuple;
                 size_t i = 0;
                 for (const auto& item : items.items) {
+                    if (is_never(item)) fail(path + "/" + key + "/" + std::to_string(i), "tuple item has the schema false, no value is valid");
                     tuple->children.push_back(build_node(item, path + "/" + key + "/" + std::to_string(i++)));
                 }
                 return tuple;
+            }
+            if (is_never(items)) {
+                // "items": false leaves only the empty array
+                node->items = std::make_unique<SchemaNode>();
+                node->min_items = get_count(schema, "minItems", path, 0);
+                if (node->min_items > 0) fail(path, "items is the schema false but minItems asks for items");
+                node->max_items = 0;
+                return node;
             }
             node->items = build_node(items, path + "/" + key);
         } else {
@@ -203,14 +276,14 @@ class Builder {
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Integer;
         if (schema.contains("minimum")) {
-            node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
+            node->minimum = lower_limit(schema, "minimum", path, /* exclusive */ false, node->no_integer);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            node->minimum = lower_limit(schema, "exclusiveMinimum", path, /* exclusive */ true, node->no_integer);
         }
         if (schema.contains("maximum")) {
-            node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
+            node->maximum = upper_limit(schema, "maximum", path, /* exclusive */ false, node->no_integer);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            node->maximum = upper_limit(schema, "exclusiveMaximum", path, /* exclusive */ true, node->no_integer);
         }
         return node;
     }
@@ -222,7 +295,12 @@ class Builder {
     }
 
     SchemaPtr build_node(const JsonValue& schema, const std::string& path) {
-        if (schema.type != Type::Object) fail(path, "schema must be an object");
+        // a boolean schema: `true` is the empty schema, `false` has no valid value
+        if (schema.type == Type::Bool) {
+            if (!schema.b) fail(path, "the schema false has no valid value");
+            return simple(SchemaNode::Any);
+        }
+        if (schema.type != Type::Object) fail(path, "schema must be an object or a boolean");
         if (const JsonValue* ref = schema.get("$ref")) return build_ref(*ref, path);
         if (schema.contains("oneOf") || schema.contains("anyOf")) {
             const std::string key = schema.contains("oneOf") ? "oneOf" : "anyOf";
@@ -285,7 +363,12 @@ class Builder {
         }
         if (type_name == "array") return build_array(schema, path);
         if (type_name == "integer") return build_integer(schema, path);
-        if (type_name == "number") return simple(SchemaNode::Number);
+        if (type_name == "number") {
+            // bounds kept as integers: the number rule ignores them, an allOf with an integer branch uses them
+            auto node = build_integer(schema, path);
+            node->kind = SchemaNode::Number;
+            return node;
+        }
         if (type_name == "boolean") return simple(SchemaNode::Boolean);
         if (type_name == "null") return simple(SchemaNode::Null);
         fail(path, "unrecognized type " + type_name);

@@ -1,6 +1,12 @@
 // src/kernels/cuda/sampler.cu - the sampler chain, in llama.cpp's order.
 //
-//     penalties -> top_k -> top_p -> min_p -> temperature -> pick
+//     penalties -> top_k -> top_a -> tfs -> typical -> top_p -> min_p -> xtc -> temperature -> pick
+//
+// koboldcpp's default order (gpttype_adapter.cpp SampleLogits): rep_pen, top_k, top_a, tfs, typical, top_p
+// (+ min_p), temp; xtc sits before the temperature stage as llama.cpp's does.  The list filters and
+// dynatemp/smoothing are koboldcpp's semantics (sample_top_a / sample_tail_free / sampler_typical /
+// llama_sample_xtc_apply / sample_entropy / sample_temperature) and need top_k <= 64 (request_parse refuses
+// them wider).
 //
 // THE ORDER IS THE WHOLE CONTENT OF THIS FILE.  llama.cpp builds its chain by walking `params.samplers`, whose default
 // is { PENALTIES, DRY, TOP_N_SIGMA, TOP_K, TYPICAL_P, TOP_P, MIN_P, XTC, TEMPERATURE } - ONE penalties stage, first,
@@ -20,47 +26,27 @@
 //   - `sampler_one_block_kernel` (the fallback when no split can run): one block per token, `top_k` block-argmax
 //     rounds, each over the logits after the previous pick.
 // `sampled_tail_warp` and `sampled_tail_pair` run top_p / min_p / temperature / draw with the same arithmetic.
+// A list longer than 64 (top_k 0 = the whole vocabulary, or top_k > 64) takes the WIDE PATH: each row's penalised
+// logits sorted in the selection order (`sampler_wide_keys_kernel`, a radix sort), then `sampler_wide_tail_kernel`,
+// the same arithmetic over the sorted list.
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/core/diag.hpp"
+#include "philox.cuh"
 
+#include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include "basalt/log.hpp"
 
 namespace basalt::kernels {
 namespace {
-
-// Philox 4x32-10, a counter-based generator.  Counter-based matters because it makes the stream a function of
-// (seed, position) rather than of how many draws came before - so a batch can be sampled in any order and a run is
-// reproducible.
-__device__ __forceinline__ uint32_t philox4x32_round(uint32_t& c0, uint32_t& c1, uint32_t& c2, uint32_t& c3,
-                                                     uint32_t k0, uint32_t k1) {
-    const uint32_t hi0 = __umulhi(0x9E3779B9u, c0);
-    const uint32_t hi1 = __umulhi(0xBB67AE85u, c2);
-    const uint32_t lo0 = 0x9E3779B9u * c0;
-    const uint32_t lo1 = 0xBB67AE85u * c2;
-    const uint32_t n0 = hi1 ^ c1 ^ k0;
-    const uint32_t n1 = lo1;
-    const uint32_t n2 = hi0 ^ c3 ^ k1;
-    const uint32_t n3 = lo0;
-    c0 = n0; c1 = n1; c2 = n2; c3 = n3;
-    return 0;
-}
-
-__device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter) {
-    uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
-    uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
-    for (int i = 0; i < 10; ++i) {
-        philox4x32_round(c0, c1, c2, c3, (uint32_t) i, 0u);
-    }
-    // 24 bits of mantissa, so the value is uniform in [0,1) with no rounding to 1.0
-    return (float) (c0 >> 8) * (1.0f / 16777216.0f);
-}
 
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.
 // The repeat penalty MULTIPLIES for non-positive logits and DIVIDES for positive ones - dividing
@@ -336,13 +322,12 @@ __global__ void __launch_bounds__(kAmThreads) sampler_greedy_top_prob_cluster_ke
 // i picks the i-th logit of the order.  NaN and -inf are never picked (`s > bv` from -inf fails); a round that finds
 // nothing yields the SENTINEL (-inf, n_vocab), stored as id 0.
 
-constexpr int kSelMax = 64;   // the widest top_k list
+constexpr int kSelMax = kSamplerNarrowMax;   // the widest list the top_k kernels keep; a longer one takes the wide path
 constexpr unsigned kFullMask = 0xFFFFFFFFu;
 
-// top_k 1..64 as given; 0 ("off") and anything wider keep 64; never more than the vocabulary
+// the list length: top_k as given, 0 (off) the whole vocabulary, never more than the vocabulary
 __host__ __device__ __forceinline__ int sampled_k(int top_k, int n_vocab) {
-    int k = (top_k > 0 && top_k < kSelMax) ? top_k : kSelMax;
-    return k > n_vocab ? n_vocab : k;
+    return (top_k > 0 && top_k < n_vocab) ? top_k : n_vocab;
 }
 
 // (bv, bi) <- the first of (bv, bi) and (ov, oi) in the selection order
@@ -362,6 +347,205 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+/// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
+/// the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
+/// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
+/// residual means p <= q everywhere, which keeps the draft).
+template <class Prob>
+__device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams& p, int t, int pick) {
+    const int d = p.drafts[t];
+    const int* qi = p.q_ids + (size_t) t * p.q_n;
+    const float* qp = p.q_p + (size_t) t * p.q_n;
+    const auto q_of = [&](int v) {
+        for (int j = 0; j < p.q_n; ++j)
+            if (qi[j] == v) return (double) qp[j];
+        return 0.0;
+    };
+    double pd = 0.0;
+    for (int i = 0; i < n; ++i)
+        if (ids[i] == d) { pd = prob(i); break; }
+    const double qd = q_of(d);
+    const float keep = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxKeep);
+    if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
+    double mass = 0.0;
+    for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
+    if (!(mass > 0.0)) return pick;
+    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * mass;
+    double cum = 0.0;
+    int last = -1;
+    for (int i = 0; i < n; ++i) {
+        const double r = fmax(prob(i) - q_of(ids[i]), 0.0);
+        if (r <= 0.0) continue;
+        cum += r;
+        last = i;
+        if (thr < cum) return ids[i];
+    }
+    return last >= 0 ? ids[last] : pick;
+}
+
+// The horde/koboldcpp list filters, after top_k and before top_p (koboldcpp's default order: top_k, top_a,
+// tfs, typical, top_p).  `x` holds the list's logits in selection order (sorted descending) and the filters
+// only NARROW n_keep.  Each softmaxes the surviving list into `scr` (k doubles, the caller's top_p terms are
+// free until top_p runs).  One warp: lane 0 runs every ordered sum exactly like the tail's top_p, so both
+// tails and all narrow variants agree bitwise.  The semantics are koboldcpp's (gpttype_adapter.cpp):
+// top_a keeps p >= top_a * p_max^2 (sample_top_a); tfs cuts where the normalized second-derivative mass
+// exceeds z - koboldcpp compares against z, llama.cpp against 1 - z (sample_tail_free); typical re-orders by
+// |shifted score| and keeps the smallest set holding typical_p of the original mass (sampler_typical): that set
+// is not a prefix of the list, so its tokens are moved to the front of x / ids, in their list order.
+// xtc is not here: koboldcpp runs it after the temperature step, on that step's probabilities.
+__device__ __forceinline__ int tail_list_filters(float* x, int* ids, int k, int n_keep, const SamplerParams& p,
+                                                 double* scr) {
+    const int lane = (int) (threadIdx.x & 31);
+    auto softmax_into = [&](int n) {
+        float mx = x[0];
+        for (int i = 1; i < n; ++i) mx = fmaxf(mx, x[i]);
+        for (int i = lane; i < n; i += 32) scr[i] = exp((double) (x[i] - mx));
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0) for (int i = 0; i < n; ++i) sum += scr[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        for (int i = lane; i < n; i += 32) scr[i] = scr[i] / sum;
+        __syncwarp();
+    };
+    if (p.top_a > 0.0f && n_keep > 1) {
+        softmax_into(n_keep);
+        if (lane == 0) {
+            const float thresh = p.top_a * (float) scr[0] * (float) scr[0];
+            for (int i = p.min_keep; i < n_keep; ++i)
+                if ((float) scr[i] < thresh) { n_keep = i; break; }
+        }
+        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+    }
+    if (p.tfs_z > 0.0f && p.tfs_z < 1.0f && n_keep > 2) {
+        softmax_into(n_keep);
+        if (lane == 0) {
+            double dsum = 0.0;
+            for (int i = 0; i + 2 < n_keep; ++i)
+                dsum += fabs((scr[i] - scr[i + 1]) - (scr[i + 1] - scr[i + 2]));
+            if (dsum > 1e-6) {
+                double cum = 0.0;
+                for (int i = 0; i + 2 < n_keep; ++i) {
+                    cum += fabs((scr[i] - scr[i + 1]) - (scr[i + 1] - scr[i + 2])) / dsum;
+                    if (cum > (double) p.tfs_z && i >= p.min_keep) { n_keep = i; break; }
+                }
+            }
+        }
+        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+    }
+    if (p.typical_p > 0.0f && p.typical_p < 1.0f && n_keep > 1) {
+        softmax_into(n_keep);
+        if (lane == 0) {
+            double entropy = 0.0;
+            for (int i = 0; i < n_keep; ++i) entropy += -(double) scr[i] * ::log((double) scr[i]);
+            float score[64];
+            int idx[64];
+            for (int i = 0; i < n_keep; ++i) {
+                score[i] = fabsf(-logf((float) scr[i]) - (float) entropy);
+                idx[i] = i;
+            }
+            for (int i = 1; i < n_keep; ++i) {              // insertion sort by score, ascending
+                const float s = score[i];
+                const int d = idx[i];
+                int j = i - 1;
+                while (j >= 0 && score[j] > s) { score[j + 1] = score[j]; idx[j + 1] = idx[j]; --j; }
+                score[j + 1] = s;
+                idx[j + 1] = d;
+            }
+            float cum = 0.0f;
+            int last = n_keep;
+            for (int i = 0; i < n_keep; ++i) {
+                cum += (float) scr[idx[i]];
+                if (cum > p.typical_p && (p.min_keep == 0 || i >= p.min_keep - 1)) { last = i + 1; break; }
+            }
+            bool kept[64] = {};
+            for (int i = 0; i < last; ++i) kept[idx[i]] = true;
+            int j = 0;                                     // the kept tokens, in their list order, to the front
+            for (int i = 0; i < n_keep; ++i)
+                if (kept[i]) { x[j] = x[i]; ids[j] = ids[i]; ++j; }
+            n_keep = j;
+        }
+        n_keep = __shfl_sync(kFullMask, n_keep, 0);
+    }
+    return n_keep;
+}
+
+// XTC (llama_sample_xtc_apply): with chance xtc_prob, drop the top tokens at or above xtc_thresh and keep the
+// tail below it (an anti-repetition cut; the survivors stay in the list's order).  koboldcpp/llama.cpp draw
+// this from the sampler's own stream - here it is a Philox stream tagged apart from the pick's, so toggling
+// xtc does not shift the pick draws.  Returns the new n_keep, the survivors moved to the front of x / ids.
+__device__ __forceinline__ int tail_xtc(float* x, int* ids, int n_keep, const SamplerParams& p, int t, double* scr) {
+    const int lane = (int) (threadIdx.x & 31);
+    if (p.xtc_prob <= 0.0f || p.xtc_thresh > 0.5f || n_keep < 2) return n_keep;
+    const float u = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxXtc);
+    if (u > p.xtc_prob) return n_keep;
+    float mx = x[0];
+    for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
+    for (int i = lane; i < n_keep; i += 32) scr[i] = exp((double) (x[i] - mx));
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
+    sum = __shfl_sync(kFullMask, sum, 0);
+    __syncwarp();
+    for (int i = lane; i < n_keep; i += 32) scr[i] = scr[i] / sum;
+    __syncwarp();
+    if (lane == 0) {
+        int pos_last = 0;
+        for (int i = 0; i < n_keep; ++i)
+            if ((float) scr[i] >= p.xtc_thresh) pos_last = i; else break;
+        if (n_keep - pos_last >= p.min_keep && pos_last > 0) {
+            for (int i = 0; i < n_keep - pos_last; ++i) { x[i] = x[i + pos_last]; ids[i] = ids[i + pos_last]; }
+            n_keep -= pos_last;
+        }
+    }
+    n_keep = __shfl_sync(kFullMask, n_keep, 0);
+    __syncwarp();
+    return n_keep;
+}
+
+// The temperature stage: the survivors' logits divided by the temperature in place - the same float multiply
+// the pick's inv_t applied, so with dynatemp and smoothing off the pick sees the old arithmetic bitwise - then
+// koboldcpp's dynamic temperature replacing that scale when its range is set (temp' = low + (high - low) *
+// (the survivors' normalized softmax entropy)^exp, sample_entropy), then the smoothing transform
+// (sample_temperature's tail: l' = -(k*sf*(l-h)^2) + (s*sf*(l-h)^3) + h, h the divided maximum,
+// k = (3 - curve)/2, s = (curve - 1)/2).  The pick softmaxes the transformed logits.
+__device__ __forceinline__ void tail_temp_stage(float* x, int n_keep, const SamplerParams& p, double* scr) {
+    const int lane = (int) (threadIdx.x & 31);
+    if (n_keep <= 1) return;
+    float scale = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    if (p.dyna_low != p.dyna_high) {
+        float mx = x[0];
+        for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, x[i]);
+        for (int i = lane; i < n_keep; i += 32) scr[i] = exp((double) (x[i] - mx));
+        __syncwarp();
+        double sum = 0.0;
+        if (lane == 0) for (int i = 0; i < n_keep; ++i) sum += scr[i];
+        sum = __shfl_sync(kFullMask, sum, 0);
+        __syncwarp();
+        double entropy = 0.0;
+        if (lane == 0)
+            for (int i = 0; i < n_keep; ++i) {
+                const double q = scr[i] / sum;
+                entropy -= q * ::log(q);
+            }
+        entropy = __shfl_sync(kFullMask, entropy, 0);
+        const float normalized = (float) entropy / logf((float) n_keep);   // max_entropy = -log(1/n_keep)
+        const float dyn = p.dyna_low + (p.dyna_high - p.dyna_low) * powf(normalized, p.dyna_exp);
+        scale = 1.0f / fmaxf(dyn, 1e-6f);
+    }
+    if (scale != 1.0f)
+        for (int i = 0; i < n_keep; ++i) x[i] *= scale;
+    if (p.smooth_factor > 0.0f) {
+        const float h = x[0];
+        const float kq = (3.0f - p.smooth_curve) * 0.5f, sq = (p.smooth_curve - 1.0f) * 0.5f;
+        for (int i = 0; i < n_keep; ++i) {
+            const float d = x[i] - h;
+            x[i] = -(kq * p.smooth_factor * d * d) + (sq * p.smooth_factor * d * d * d) + h;
+        }
+    }
+}
+
+
 /// /// **THE TAIL ON ONE WARP.**  `sel_ids` / `sel_logit` (shared, `k` entries) are the top_k list in selection order;
 /// /// the 32 lanes of one warp call this and lane 0 writes `out[t]`.  The tail's doubles run on one warp (FP64 issues
 /// /// at a small fraction of FP32): the lanes share the `exp`s (one per entry, into `ex`) and then the quotients, and
@@ -371,35 +555,34 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
 /// /// `qprob` (optional): for t < nq, qprob[t] <- the final probability of token query[t] (0 outside the kept list),
 /// /// written after the pick, which it does not touch.
 template <bool kProb = false>
-__device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, int k, const SamplerParams& p, int t,
+__device__ void sampled_tail_warp(int* sel_ids, float* sel_logit, int k, const SamplerParams& p, int t,
                                   int* __restrict__ out, double* ex, float* prob_out = nullptr,
                                   const int* query = nullptr, int nq = 0, float* qprob = nullptr) {
     const int lane = (int) (threadIdx.x & 31);
-    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
-    int n_keep = k;
-    float mx = sel_logit[0];
-    for (int i = 1; i < k; ++i) mx = fmaxf(mx, sel_logit[i]);
+    int n_keep = tail_list_filters(sel_logit, sel_ids, k, k, p, ex);
     if (p.top_p < 1.0f) {
-        for (int i = lane; i < k; i += 32) ex[i] = exp((double) sel_logit[i] - (double) mx);
+        float mx = sel_logit[0];
+        for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, sel_logit[i]);
+        for (int i = lane; i < n_keep; ++i) ex[i] = exp((double) sel_logit[i] - (double) mx);
         __syncwarp();
         double sum = 0.0;
         if (lane == 0)
-            for (int i = 0; i < k; ++i) sum += ex[i];
+            for (int i = 0; i < n_keep; ++i) sum += ex[i];
         sum = __shfl_sync(kFullMask, sum, 0);
-        __syncwarp();                            // lane 0 has read every `ex` before it is overwritten
-        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        __syncwarp();
+        for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
         __syncwarp();
         int cut = k;
         if (lane == 0) {
             double cum = 0.0;
-            for (int i = 0; i < k; ++i) {
+            for (int i = 0; i < n_keep; ++i) {
                 cum += ex[i];
                 if (cum >= (double) p.top_p) { cut = i + 1; break; }
             }
         }
         cut = __shfl_sync(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
-        n_keep = cut;
+        n_keep = cut < n_keep ? cut : n_keep;
         __syncwarp();                            // `ex` is written again below
     }
    // min_p on top_p's survivors (every lane, the same float arithmetic)
@@ -408,10 +591,14 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
-    // temperature, then one Philox draw
-    float smx = sel_logit[0] * inv_t;
-    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
-    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
+    tail_temp_stage(sel_logit, n_keep, p, ex);          // koboldcpp's xtc reads the temperatures' probabilities
+    n_keep = tail_xtc(sel_logit, sel_ids, n_keep, p, t, ex);
+    if (p.top_ids != nullptr)
+        for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? sel_ids[i] : -1;
+    // one Philox draw over the transformed survivors
+    float smx = sel_logit[0];
+    for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i]);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) sel_logit[i] - (double) smx);
     __syncwarp();
     double sum = 0.0;
     if (lane == 0)
@@ -429,6 +616,11 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
             cum += ex[i];
             if ((double) u < cum) { pick = sel_ids[i]; pi = i; break; }
         }
+        if (t < p.n_drawn && n_keep > 0) {
+            pick = drawn_pick(sel_ids, [&](int i) { return ex[i]; }, n_keep, p, t, pick);
+            for (int i = 0; i < n_keep; ++i)
+                if (sel_ids[i] == pick) { pi = i; break; }
+        }
         out[t] = pick;
         if constexpr (kProb) *prob_out = n_keep > 0 ? (float) ex[pi] : 1.0f;
         if (qprob != nullptr && t < nq) {
@@ -442,11 +634,6 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     }
 }
 
-/// /// **THE ONE-BLOCK SAMPLED PATH.**  Round i's candidates are the logits strictly AFTER round i-1's pick in the
-/// /// selection order, `s < prev_v || (s == prev_v && v > prev_i)`: the picks so far are the first i of the order, so
-/// /// what comes after the last one is what has not been picked.  The round is a block argmax with the same tie rule.
-/// /// An empty round leaves (-inf, id 0), and every round after it is empty (nothing after -inf beats -inf).
-/// /// O(k x n_vocab) per row, then warp 0 runs the tail.  The fallback when the split path cannot run.
 __global__ void __launch_bounds__(1024)
 sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
                          int history_len, const SamplerParams p, int* __restrict__ out,
@@ -479,6 +666,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     };
 
     const int k = sampled_k(p.top_k, n_vocab);
+    if (k > kSelMax) __trap();   // a longer list is the wide path's (sample_tokens_impl)
     __shared__ int sel_ids[kSelMax];
     __shared__ float sel_logit[kSelMax];
     __shared__ double ex[kSelMax];
@@ -520,7 +708,6 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
     if (warp != 0) return;
     sampled_tail_warp(sel_ids, sel_logit, k, p, t, out, ex, nullptr, query, nq, qprob);
 }
-
 // ---- THE SPLIT top_k.  The one-block kernel keeps a row on ONE SM and walks its logits k times.  Here a warp keeps the
 // top_k of 1,024 logits held in registers, four warps make a block of 4,096 logits that merges their lists, and a row
 // is 61 such blocks over the whole GPU; one warp per row then merges the 61 lists and runs the tail.  Exact, because
@@ -871,6 +1058,7 @@ struct TailShared {
     double pre2[kSortSpan];                  // the ordered prefix sums of e2
     float x[kSortSpan];
     int id[kSortSpan];
+    int nk;                                  // the list stage's survivors (warp 0 -> warp 1)
 };
 
 // the warp's 32 values sorted, largest first (values only: no NaN reaches here)
@@ -967,54 +1155,62 @@ __device__ __forceinline__ void ordered_scan(const double* a, int n, At&& at) {
 
 /// **THE TAIL ON TWO WARPS** (k <= 32): the sorted list's first 32 entries are in `ts.x` / `ts.id` (the ids mapped as
 /// `sampled_tail_warp` reads them), and warps 0 and 1 of the block call this.  The arithmetic is
-/// `sampled_tail_warp`'s, value for value: the same `exp` arguments, every ordered sum and cumulative scan in the same
-/// order (on one lane), the same correctly rounded quotients.  Only where the work waits changes:
-/// - the list is sorted, so its first entry is its maximum (`fmaxf` over it gives that value up to the sign of a zero,
-///   and the `exp` of a difference that is a zero of either sign is 1), and the temperature pass's maximum is the first
-///   entry's too: warp 1 runs that pass's `exp`s and its ordered prefix sums while warp 0 runs top_p, and the sum over
-///   the first n_keep is the n_keep-th prefix sum;
-/// - a scan reads its terms ahead of its adds and records where it first crosses, so no compare waits in the chain
-///   of adds (the few sums past the crossing are never read).
+/// `sampled_tail_warp`'s, value for value: the same list filters, the same `exp` arguments, every ordered sum and
+/// cumulative scan in the same order (on lane 0 of warp 0), the same correctly rounded quotients.  Only where the
+/// work waits changes: warp 0 alone runs the list filters, top_p, min_p, the temperature stage and xtc (the
+/// transformed survivors land in ts.x), publishes n_keep in ts.nk, and warp 1 then runs the temperature pass's
+/// `exp`s and its ordered prefix sums over the survivors before the pick.
 __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p, int t, int* __restrict__ out,
                                   const int* query, int nq, float* qprob) {
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
-    const float x0 = ts.x[0];
     const bool mine = lane < k;
     if (warp == 1) {
-        const float smx = x0 * inv_t;
-        if (mine) ts.e2[lane] = exp((double) (ts.x[lane] * inv_t) - (double) smx);
-        __syncwarp();
-        if (lane == 0) ordered_scan(ts.e2, k, [&](int i, double acc) { ts.pre2[i] = acc; return false; });
+        tail_pair_sync();                    // warp 0's list stage
+        const int nk = ts.nk;
+        if (nk > 0) {
+            float mx = ts.x[0];
+            for (int i = 1; i < nk; ++i) mx = fmaxf(mx, ts.x[i]);
+            if (lane < nk) ts.e2[lane] = exp((double) ts.x[lane] - (double) mx);
+            __syncwarp();
+            if (lane == 0) ordered_scan(ts.e2, nk, [&](int i, double acc) { ts.pre2[i] = acc; return false; });
+        }
         tail_pair_sync();
         return;
     }
-    int n_keep = k;
+    int n_keep = tail_list_filters(ts.x, ts.id, k, k, p, ts.e1);
     if (p.top_p < 1.0f) {
-        if (mine) ts.e1[lane] = exp((double) ts.x[lane] - (double) x0);
+        float mx = ts.x[0];
+        for (int i = 1; i < n_keep; ++i) mx = fmaxf(mx, ts.x[i]);
+        if (mine) ts.e1[lane] = exp((double) ts.x[lane] - (double) mx);
         __syncwarp();
         double sum = 0.0;
-        if (lane == 0) ordered_scan(ts.e1, k, [&](int, double acc) { sum = acc; return false; });
+        if (lane == 0) ordered_scan(ts.e1, n_keep, [&](int, double acc) { sum = acc; return false; });
         sum = __shfl_sync(kFullMask, sum, 0);
         if (mine) ts.e1[lane] = ts.e1[lane] / sum;
         __syncwarp();
         int cut = k;
         if (lane == 0)
-            ordered_scan(ts.e1, k, [&](int i, double cum) {
+            ordered_scan(ts.e1, n_keep, [&](int i, double cum) {
                 if (cut == k && cum >= (double) p.top_p) cut = i + 1;
                 return cut != k;
             });
         cut = __shfl_sync(kFullMask, cut, 0);
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
-        n_keep = cut;
+        n_keep = cut < n_keep ? cut : n_keep;
     }
     if (p.min_p > 0.0f) {
-        const float thresh = x0 + logf(p.min_p);
-        const unsigned below = __ballot_sync(kFullMask, mine && ts.x[lane] < thresh);
+        const float thresh = ts.x[0] + logf(p.min_p);
+        const unsigned below = __ballot_sync(kFullMask, mine && lane < n_keep && ts.x[lane] < thresh);
         const int first = below ? __ffs(below) - 1 : k;
         if (first < n_keep) n_keep = first;
     }
-    tail_pair_sync();                        // warp 1's terms and prefix sums
+    tail_temp_stage(ts.x, n_keep, p, ts.e1);            // koboldcpp's xtc reads the temperature's probabilities
+    n_keep = tail_xtc(ts.x, ts.id, n_keep, p, t, ts.e1);
+    if (p.top_ids != nullptr)
+        for (int i = lane; i < p.n_top; i += 32) p.top_ids[(size_t) t * p.n_top + i] = i < n_keep ? ts.id[i] : -1;
+    ts.nk = n_keep;
+    tail_pair_sync();                        // release warp 1: it computes e2/pre2 over the transformed survivors
+    tail_pair_sync();                        // and re-joins us when they are written (both warps arrive twice)
     const double sum2 = n_keep > 0 ? ts.pre2[n_keep - 1] : 0.0;
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
@@ -1026,7 +1222,8 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
             if (!found && (double) u < cum) { pi = i; found = true; }
             return found;
         });
-        out[t] = ts.id[pi];
+        out[t] = t < p.n_drawn && n_keep > 0 ? drawn_pick(ts.id, [&](int i) { return ts.e2[i]; }, n_keep, p, t, ts.id[pi])
+                                              : ts.id[pi];
         if (qprob != nullptr && t < nq) {
             const int q = query[t];
             float pq = 0.0f;
@@ -1211,7 +1408,412 @@ int2* split_scratch(void* stream, size_t entries, unsigned** done) {
     return ptr;
 }
 
+// ---- THE WIDE PATH: a list longer than 64 entries (top_k 0 = the whole vocabulary).  A row's penalised logits become
+// sort keys in the selection order, the ids their values, and a stable radix sort orders them: the key of a value is
+// the complement of its order-preserving bit map, with -0 read as +0 (they compare equal, so a tie falls to the lower
+// id, which the stable sort keeps) and NaN and -inf as -inf, the sentinel no round picks (its terms are 0).  Then the
+// chain of `sampled_tail_warp` over the sorted list - top_p over the list's softmax, min_p, temperature over the kept
+// prefix, one Philox draw at (seed, counter + row) - with the same exp arguments, its sums CHUNKED so that every SM
+// takes a part: chunk c of a length n is [c C, (c + 1) C), C = ceil(n / 1024), summed in order by one thread; the
+// chunk sums are combined by a fixed tree (an inclusive scan of 32 per warp, shuffles up by 1, 2, 4, 8, 16, then the
+// same over the 32 warp totals), and a cumulative value is its chunk's prefix plus its run in the chunk.  A crossing is
+// tested against the threshold times the total (top_p: cum >= top_p S; the draw: u S < cum), so no quotient is formed
+// per entry.  The same chain at every launch, so a seed replays its draws; sampler_parity's mirror runs the same order.
+constexpr int kWideBlockSpan = 4096;   // logits per block of the key pass (its penalty bitmap: 512 bytes)
+constexpr int kWideKeyThreads = 256;
+constexpr int kWideChunks = 1024;      // chunks of a list's sums, each summed in order by one thread
+constexpr int kWideTermChunks = 8;     // chunks one block of the terms pass takes: all its threads compute their terms
+constexpr int kWideTermThreads = 256;
+constexpr int kWideRows = 8;           // rows of one pass (their buffers); more rows take several passes
+
+// a row's scan state between the wide path's launches
+struct WideRow {
+    double total1, total2;   // top_p's sum over the list, the temperature pass's over the kept prefix
+    int cut, below;          // the first entry meeting top_p, the first under min_p's threshold (k: none)
+    int n_keep, pick, qpos;  // the kept prefix, the first entry the draw meets, the query's place (INT_MAX: none)
+};
+
+__device__ __forceinline__ unsigned wide_key(float x) {
+    unsigned u = __float_as_uint(x);
+    if (!(x > __int_as_float(0xff800000))) u = 0xff800000u;   // NaN and -inf: the sentinel
+    else if (x == 0.0f) u = 0u;
+    const unsigned asc = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ~asc;
+}
+
+__device__ __forceinline__ float wide_value(unsigned key) {
+    const unsigned asc = ~key;
+    return __uint_as_float((asc & 0x80000000u) ? (asc & 0x7fffffffu) : ~asc);
+}
+
+/// Each row's penalised logits as sort keys, and their ids: grid (blocks of 4,096 logits, rows), the penalties and the
+/// bias as the split kernels apply them.  Block 0 of a row also clears its scan state.
+__global__ void __launch_bounds__(kWideKeyThreads)
+sampler_wide_keys_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history, int history_len,
+                         const SamplerParams p, int k, unsigned* __restrict__ keys, int* __restrict__ ids,
+                         WideRow* __restrict__ st) {
+    const int t = blockIdx.y;
+    const float* l = logits + (size_t) t * n_vocab;
+    const int blo = (int) blockIdx.x * kWideBlockSpan;
+    if (blockIdx.x == 0 && threadIdx.x == 0) st[t] = WideRow{0.0, 0.0, k, k, k, INT_MAX, INT_MAX};
+    const int* hrow = history ? history + (size_t) t * history_len : nullptr;
+    int hlen = 0;
+    if (hrow) {
+        hlen = p.penalty_last_n < history_len ? p.penalty_last_n : history_len;
+        if (hlen < 0) hlen = 0;
+        hrow += history_len - hlen;          // the window is the TAIL
+    }
+    __shared__ unsigned int bits[kWideBlockSpan / 32];
+    const bool use_bits = hrow != nullptr && hlen > 0;
+    if (use_bits) {
+        for (int w = threadIdx.x; w < kWideBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
+        __syncthreads();
+        for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
+            const int h = hrow[i];
+            if (h >= 0 && h < n_vocab && h >= blo && h - blo < kWideBlockSpan)
+                atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
+        }
+        __syncthreads();
+    }
+    unsigned* kr = keys + (size_t) t * n_vocab;
+    int* ir = ids + (size_t) t * n_vocab;
+    for (int b = threadIdx.x; b < kWideBlockSpan && blo + b < n_vocab; b += blockDim.x) {
+        const int v = blo + b;
+        float s = p.logit_bias ? l[v] + p.logit_bias[v] : l[v];
+        if (use_bits && (bits[b >> 5] & (1u << (b & 31)))) s = apply_penalties(s, history_count(hrow, hlen, v), p);
+        kr[v] = wide_key(s);
+        ir[v] = v;
+    }
+}
+
+__device__ __forceinline__ int wide_kept(const WideRow& r, int k, int min_keep) {
+    int cut = r.cut < k ? r.cut + 1 : k;
+    if (cut < min_keep) cut = min_keep < k ? min_keep : k;
+    return cut < r.below ? cut : r.below;
+}
+
+/// One pass's terms and chunk sums: grid (kWideChunks / kWideTermChunks, rows) x kWideTermThreads, block b the chunks
+/// b * kWideTermChunks.. of the pass's length (pass 1: the list, k; pass 2: the kept prefix).  The block's threads compute
+/// the terms of those chunks' entries together; then one thread per chunk sums its terms in order.  Pass 1 holds
+/// exp(x - x0), pass 2 exp(x / T - x0 / T); pass 2's block 0 records the kept prefix.
+__global__ void __launch_bounds__(kWideTermThreads)
+sampler_wide_terms_kernel(const unsigned* __restrict__ keys, int n_vocab, int k, const SamplerParams p, int pass,
+                          double* __restrict__ e, double* __restrict__ part, WideRow* __restrict__ st) {
+    const int t = blockIdx.y, c0 = (int) blockIdx.x * kWideTermChunks;
+    const unsigned* kr = keys + (size_t) t * n_vocab;
+    double* er = e + (size_t) t * n_vocab;
+    const float x0 = wide_value(kr[0]);
+    const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
+    const float smx = x0 * inv_t;            // the list is sorted: its first product is the largest
+    const int n = pass == 1 ? k : wide_kept(st[t], k, p.min_keep);
+    if (pass == 2 && c0 == 0 && threadIdx.x == 0) st[t].n_keep = n;
+    const int C = (n + kWideChunks - 1) / kWideChunks;
+    const int lo = min(n, c0 * C), hi = min(n, (c0 + kWideTermChunks) * C);
+    for (int i = lo + (int) threadIdx.x; i < hi; i += kWideTermThreads) {
+        const float x = wide_value(kr[i]);
+        er[i] = pass == 1 ? exp((double) x - (double) x0) : exp((double) (x * inv_t) - (double) smx);
+    }
+    __syncthreads();
+    if (threadIdx.x >= kWideTermChunks) return;
+    const int c = c0 + (int) threadIdx.x;
+    const int clo = min(n, c * C), chi = min(n, clo + C);
+    double s = 0.0;
+    for (int i = clo; i < chi; ++i) s += er[i];
+    part[(size_t) t * kWideChunks + c] = s;
+}
+
+/// The chunk sums' fixed tree: grid (rows) x 1024 threads; each chunk's prefix (the chunk sums before it) into `pre`,
+/// the total into the row's state.
+__global__ void __launch_bounds__(kWideChunks)
+sampler_wide_scan_kernel(const double* __restrict__ part, double* __restrict__ pre, int pass, WideRow* __restrict__ st) {
+    __shared__ double warp_incl[32];
+    const int t = blockIdx.x, c = (int) threadIdx.x, lane = c & 31, w = c >> 5;
+    const double v = part[(size_t) t * kWideChunks + c];
+    double incl = v;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const double o = __shfl_up_sync(kFullMask, incl, off);
+        if (lane >= off) incl = incl + o;
+    }
+    const double lane_excl = __shfl_up_sync(kFullMask, incl, 1);
+    if (lane == 31) warp_incl[w] = incl;
+    __syncthreads();
+    if (w == 0) {
+        double x = warp_incl[lane];
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const double o = __shfl_up_sync(kFullMask, x, off);
+            if (lane >= off) x = x + o;
+        }
+        warp_incl[lane] = x;
+    }
+    __syncthreads();
+    const double warp_excl = w > 0 ? warp_incl[w - 1] : 0.0;
+    pre[(size_t) t * kWideChunks + c] = warp_excl + (lane > 0 ? lane_excl : 0.0);
+    if (c == 0) {
+        if (pass == 1) st[t].total1 = warp_incl[31];
+        else st[t].total2 = warp_incl[31];
+    }
+}
+
+/// One pass's search: grid (32, rows) x 32 threads over the same chunks as its terms.  Pass 1: the first entry whose
+/// cumulative value reaches top_p S, and (min_p) the first entry under the threshold; pass 2: the first entry whose
+/// cumulative value exceeds u S, and the query's place in the kept prefix.
+__global__ void __launch_bounds__(32)
+sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab, int k,
+                           const SamplerParams p, int pass, const double* __restrict__ e, const double* __restrict__ pre,
+                           const int* __restrict__ query, int nq, WideRow* __restrict__ st) {
+    const int t = blockIdx.y, c = (int) (blockIdx.x * 32 + threadIdx.x);
+    const unsigned* kr = keys + (size_t) t * n_vocab;
+    const double* er = e + (size_t) t * n_vocab;
+    WideRow& r = st[t];
+    const int n = pass == 1 ? k : r.n_keep;
+    const int C = (n + kWideChunks - 1) / kWideChunks;
+    const int lo = min(n, c * C), hi = min(n, lo + C);
+    if (pass == 1) {
+        if (p.min_p > 0.0f) {
+            const float thresh = wide_value(kr[0]) + logf(p.min_p);
+            for (int i = lo; i < hi; ++i)
+                if (wide_value(kr[i]) < thresh) { atomicMin(&r.below, i); break; }
+        }
+        if (p.top_p < 1.0f) {
+            const double thr = (double) p.top_p * r.total1;
+            double cum = pre[(size_t) t * kWideChunks + c];
+            for (int i = lo; i < hi; ++i) {
+                cum += er[i];
+                if (cum >= thr) { atomicMin(&r.cut, i); break; }
+            }
+        }
+        return;
+    }
+    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * r.total2;
+    double cum = pre[(size_t) t * kWideChunks + c];
+    for (int i = lo; i < hi; ++i) {
+        cum += er[i];
+        if (thr < cum) { atomicMin(&r.pick, i); break; }
+    }
+    if (query != nullptr && t < nq) {
+        const int q = query[t];
+        const int* irow = ids + (size_t) t * n_vocab;
+        for (int i = lo; i < hi; ++i)
+            if (irow[i] == q) { r.qpos = i; break; }
+    }
+}
+
+/// The picks and the query probabilities: one thread per row.
+__global__ void sampler_wide_out_kernel(const unsigned* __restrict__ keys, const int* __restrict__ ids, int n_vocab,
+                                        int n_rows, const double* __restrict__ e, const WideRow* __restrict__ st,
+                                        int t0, int* __restrict__ out, int nq, float* __restrict__ qprob) {
+    const int t = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (t >= n_rows) return;
+    const unsigned* kr = keys + (size_t) t * n_vocab;
+    const float ninf = __int_as_float(0xff800000);
+    const WideRow& r = st[t];
+    const bool live = wide_value(kr[0]) > ninf;   // else no selectable logit: the sentinel, id 0
+    const int pi = r.pick < r.n_keep ? r.pick : (r.n_keep > 0 ? r.n_keep - 1 : 0);
+    out[t0 + t] = live && wide_value(kr[pi]) > ninf ? ids[(size_t) t * n_vocab + pi] : 0;
+    if (qprob != nullptr && t0 + t < nq)
+        qprob[t0 + t] = live && r.qpos < r.n_keep ? (float) (e[(size_t) t * n_vocab + r.qpos] / r.total2) : 0.0f;
+}
+
+// The wide path's buffers, one set per device, for kWideRows rows of the vocabulary:
+// the keys and ids in, which the passes then reuse as their terms (8 bytes an entry), the sorted keys and ids, the
+// chunk sums and prefixes, the rows' scan state and the sorts' own storage, one per row: the rows' sorts run on streams
+// of their own (`side`, forked at `fork` and joined at `join`), since one row's sort leaves most of the card idle.
+// Every stream of the device shares the set (a batch's sessions each have a stream; a set is ~50 MB at a 200K
+// vocabulary): a pass records `done` on its stream, and a pass on another stream waits for it first.
+// Grown (a grown-out set is retired, as the split's), never shrunk; false when the memory cannot be had.
+struct WideBuffers {
+    unsigned* keys_in;
+    int* ids_in;
+    double* terms;
+    unsigned* keys;
+    int* ids;
+    double* part;
+    double* pre;
+    WideRow* rows;
+    char* temp;             // kWideRows sorts' storage, `temp_stride` bytes apart
+    size_t temp_bytes, temp_stride;
+    cudaStream_t side[kWideRows - 1];   // rows 1.. sort there, row 0 on the caller's stream
+    cudaEvent_t fork;
+    cudaEvent_t join[kWideRows - 1];
+    cudaEvent_t done;       // recorded on the caller's stream after the pass
+};
+
+// A set's bytes for `n_vocab` entries; `temp`: one sort's storage (256-byte rounded). 0 when the sort cannot size itself.
+size_t wide_set_bytes(int n_vocab, size_t& temp) {
+    temp = 0;
+    if (cub::DeviceRadixSort::SortPairs(nullptr, temp, (const unsigned*) nullptr, (unsigned*) nullptr, (const int*) nullptr,
+                                        (int*) nullptr, n_vocab, 0, 32) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    temp = (temp + 255) / 256 * 256;
+    const size_t chunks = (size_t) kWideRows * kWideChunks * sizeof(double);
+    const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;
+    const size_t row = (size_t) kWideRows * n_vocab * 4;
+    return 4 * row + 2 * chunks + state + temp * kWideRows;
+}
+
+bool wide_buffers(void* stream, int n_vocab, WideBuffers& out) {
+    struct Slot {
+        int device;
+        int n_vocab;
+        void* base;
+        size_t temp_bytes;
+        cudaStream_t side[kWideRows - 1];
+        cudaEvent_t fork;
+        cudaEvent_t join[kWideRows - 1];
+        cudaEvent_t done;
+        void* last;          // the stream of the last pass (nullptr: none yet)
+    };
+    static std::mutex mu;
+    static std::vector<Slot> slots;
+    static std::vector<void*> retired;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    Slot* slot = nullptr;
+    for (Slot& s : slots)
+        if (s.device == device) slot = &s;
+    if (slot == nullptr) {
+        if (stream_capturing(stream)) return false;
+        Slot ns{device, 0, nullptr, 0, {}, nullptr, {}, nullptr, nullptr};
+        bool ok = cudaEventCreateWithFlags(&ns.fork, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&ns.done, cudaEventDisableTiming) == cudaSuccess;
+        for (int i = 0; ok && i < kWideRows - 1; ++i)
+            ok = cudaStreamCreateWithFlags(&ns.side[i], cudaStreamNonBlocking) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&ns.join[i], cudaEventDisableTiming) == cudaSuccess;
+        if (!ok) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        slots.push_back(ns);
+        slot = &slots.back();
+    }
+    const size_t chunks = (size_t) kWideRows * kWideChunks * sizeof(double);
+    const size_t state = ((size_t) kWideRows * sizeof(WideRow) + 255) / 256 * 256;
+    if (slot->n_vocab < n_vocab) {
+        size_t temp = 0;
+        const size_t bytes = wide_set_bytes(n_vocab, temp);
+        void* base = nullptr;
+        if (bytes == 0 || stream_capturing(stream) || cudaMalloc(&base, bytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        if (slot->base != nullptr) retired.push_back(slot->base);
+        slot->base = base;
+        slot->n_vocab = n_vocab;
+        slot->temp_bytes = temp;
+    }
+    char* b = (char*) slot->base;
+    const size_t have = (size_t) kWideRows * slot->n_vocab * 4;
+    out.keys_in = (unsigned*) b;
+    out.ids_in = (int*) (b + have);
+    out.terms = (double*) b;                 // row t's terms at t * n_vocab doubles: within keys_in and ids_in
+    out.keys = (unsigned*) (b + 2 * have);
+    out.ids = (int*) (b + 3 * have);
+    out.part = (double*) (b + 4 * have);
+    out.pre = (double*) (b + 4 * have + chunks);
+    out.rows = (WideRow*) (b + 4 * have + 2 * chunks);
+    out.temp = b + 4 * have + 2 * chunks + state;
+    out.temp_bytes = slot->temp_bytes;
+    out.temp_stride = slot->temp_bytes;
+    for (int i = 0; i < kWideRows - 1; ++i) {
+        out.side[i] = slot->side[i];
+        out.join[i] = slot->join[i];
+    }
+    out.fork = slot->fork;
+    out.done = slot->done;
+    // after the last pass, which ran on another stream (in a capture: as an external event's wait node)
+    const bool capturing = stream_capturing(stream);
+    if (slot->last != nullptr && slot->last != stream &&
+        cudaStreamWaitEvent((cudaStream_t) stream, slot->done, capturing ? cudaEventWaitExternal : 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    slot->last = stream;
+    return true;
+}
+
+void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
+                 const SamplerParams& p, int k, int* out, const int* query, int n_query, float* qprob, void* stream) {
+    WideBuffers w{};
+    if (!wide_buffers(stream, n_vocab, w)) {
+        basalt::log::error("basalt", "sample_tokens: no memory for a %d-entry list (top_k %d)", k, p.top_k);
+        std::exit(1);
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int nb = (n_vocab + kWideBlockSpan - 1) / kWideBlockSpan;
+    const bool hist = history != nullptr && history_len > 0 && p.penalty_last_n > 0;
+    for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {
+        const int R = n_tokens - t0 < kWideRows ? n_tokens - t0 : kWideRows;
+        SamplerParams pr = p;
+        pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
+        sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
+            logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
+            pr, k, w.keys_in, w.ids_in, w.rows);
+        // each row's sort on a stream of its own, joined before the terms
+        if (R > 1 && cudaEventRecord(w.fork, cs) != cudaSuccess) {
+            basalt::log::error("basalt", "sample_tokens sort: cannot fork the rows' sorts");
+            std::exit(1);
+        }
+        for (int t = 0; t < R; ++t) {
+            size_t temp = w.temp_bytes;
+            const size_t o = (size_t) t * n_vocab;
+            const cudaStream_t ss = t == 0 ? cs : w.side[t - 1];
+            cudaError_t se = t == 0 ? cudaSuccess : cudaStreamWaitEvent(ss, w.fork, 0);
+            if (se == cudaSuccess)
+                se = cub::DeviceRadixSort::SortPairs(w.temp + (size_t) t * w.temp_stride, temp, w.keys_in + o, w.keys + o,
+                                                     w.ids_in + o, w.ids + o, n_vocab, 0, 32, ss);
+            if (se == cudaSuccess && t > 0) se = cudaEventRecord(w.join[t - 1], ss);
+            if (se != cudaSuccess) {
+                basalt::log::error("basalt", "sample_tokens sort: %s", cudaGetErrorString(se));
+                std::exit(1);
+            }
+        }
+        for (int t = 1; t < R; ++t)
+            if (cudaStreamWaitEvent(cs, w.join[t - 1], 0) != cudaSuccess) {
+                basalt::log::error("basalt", "sample_tokens sort: cannot join the rows' sorts");
+                std::exit(1);
+            }
+        const dim3 grid(kWideChunks / 32, (unsigned) R), tgrid(kWideChunks / kWideTermChunks, (unsigned) R);
+        if (p.top_p < 1.0f) {
+            sampler_wide_terms_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.keys, n_vocab, k, pr, 1, w.terms, w.part, w.rows);
+            sampler_wide_scan_kernel<<<(unsigned) R, kWideChunks, 0, cs>>>(w.part, w.pre, 1, w.rows);
+        }
+        if (p.top_p < 1.0f || p.min_p > 0.0f)
+            sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 1, w.terms, w.pre, nullptr, 0,
+                                                            w.rows);
+        sampler_wide_terms_kernel<<<tgrid, kWideTermThreads, 0, cs>>>(w.keys, n_vocab, k, pr, 2, w.terms, w.part, w.rows);
+        sampler_wide_scan_kernel<<<(unsigned) R, kWideChunks, 0, cs>>>(w.part, w.pre, 2, w.rows);
+        // the query rows of this pass (row t0 + t asks for query[t0 + t])
+        const int nq = n_query - t0 > 0 ? n_query - t0 : 0;
+        sampler_wide_search_kernel<<<grid, 32, 0, cs>>>(w.keys, w.ids, n_vocab, k, pr, 2, w.terms, w.pre,
+                                                        query != nullptr && nq > 0 ? query + t0 : nullptr, nq, w.rows);
+        sampler_wide_out_kernel<<<1, 32, 0, cs>>>(w.keys, w.ids, n_vocab, R, w.terms, w.rows, t0, out,
+                                                  qprob != nullptr ? n_query : 0, qprob);
+    }
+    if (cudaEventRecordWithFlags(w.done, cs, stream_capturing(stream) ? cudaEventRecordExternal : 0) != cudaSuccess) {
+        basalt::log::error("basalt", "sample_tokens: cannot mark the wide pass done");
+        std::exit(1);
+    }
+}
+
 }  // namespace
+
+size_t sampler_wide_bytes(int n_vocab) {
+    size_t temp = 0;
+    return n_vocab > 0 ? wide_set_bytes(n_vocab, temp) : 0;
+}
+
+bool sampler_wide_reserve(int n_vocab, void* stream) {
+    WideBuffers w{};
+    return n_vocab > 0 && wide_buffers(stream, n_vocab, w);
+}
 
 bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return true;
@@ -1250,7 +1852,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
     cfg.gridDim = dim3(kAmCtas, (unsigned) n_tokens, 1);
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_cluster_kernel, logits, n_vocab, out);
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens cluster launch: %s\n", cudaGetErrorString(e));
+        basalt::log::error("basalt", "sample_tokens cluster launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1294,7 +1896,7 @@ bool sample_greedy_top_prob(const float* logits, int n_tokens, int n_vocab, cons
     const cudaError_t e = cudaLaunchKernelEx(&cfg, sampler_greedy_top_prob_cluster_kernel, logits, n_vocab, map, out,
                                              probs);
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_greedy_top_prob launch: %s\n", cudaGetErrorString(e));
+        basalt::log::error("basalt", "sample_greedy_top_prob launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     return true;
@@ -1309,15 +1911,33 @@ namespace {
 
 // The sampled path's split: 0 the two launches (block lists, then one warp per row), 1 the one launch with k argmax
 // rounds per warp (`sampler_fused_kernel`), 2 the one launch with bitonic networks (`sampler_sort_kernel`, top_k <= 32;
-// a wider top_k takes 1).  Every one picks the same token.
+// a wider top_k takes 1), 3 the wide path at any length.  Every one picks the same token.  A list longer than 64
+// takes the wide path whatever the split.
 constexpr int kEngineSplit = 2;
+
+void ensure_dynamic_smem(const void* func, int slot, unsigned shmem) {
+    if (shmem <= 32u * 1024u) return;
+    static std::mutex mu;
+    static unsigned raised[2][64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (shmem <= raised[slot][dev]) return;
+    if (cudaFuncSetAttribute(func, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shmem) == cudaSuccess)
+        raised[slot][dev] = shmem;
+    else
+        (void) cudaGetLastError();
+}
 
 void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
     if (n_tokens <= 0 || n_vocab <= 0) return;
     if (qprob == nullptr) n_query = 0;
     if (p.penalty_last_n > 0 && (history == nullptr || history_len <= 0)) {
-        std::fprintf(stderr, "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)\n",
+        basalt::log::error("basalt", "sample_tokens: penalty_last_n %d needs a history (got %p, len %d)",
                      p.penalty_last_n, (const void*) history, history_len);
         std::exit(1);
     }
@@ -1330,9 +1950,11 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream))) {
+            ensure_dynamic_smem((const void*) sampler_greedy_kernel, 0, shmem);
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+        }
     } else {
         // The split top_k over 4,096-logit blocks (61 per row for 248,320 logits).  The one-block kernel when the
         // split cannot run: a wider vocabulary than the merge holds, more than `kSplitMaxRows` rows (the engine
@@ -1341,12 +1963,19 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
         int2* scratch = nullptr;
         unsigned* done = nullptr;
-        if (n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
+        if (k <= kSelMax && split != 3 && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
             !stream_capturing(stream))
             // sized for 16 rows and 64 entries at least, so a verify window or a wider top_k does not regrow it
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax, &done);
         const dim3 grid((unsigned) n_blocks, (unsigned) n_tokens);
-        if (scratch == nullptr) {
+        if ((k > kSelMax || split == 3) && p.n_drawn > 0) {
+            basalt::log::error("basalt", "sample_tokens: drawn drafts on the wide path (a list of %d)", k);
+            std::exit(1);
+        }
+        if (k > kSelMax || split == 3) {
+            sample_wide(logits, n_tokens, n_vocab, history, history_len, p, k, out, query, n_query, qprob, stream);
+        } else if (scratch == nullptr) {
+            ensure_dynamic_smem((const void*) sampler_one_block_kernel, 1, shmem);
             sampler_one_block_kernel<<<(unsigned) n_tokens, 1024, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, out, query, n_query, qprob);
         } else if (split == 2 && k <= kSortSpan) {
@@ -1364,7 +1993,7 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "sample_tokens launch: %s\n", cudaGetErrorString(e));
+        basalt::log::error("basalt", "sample_tokens launch: %s", cudaGetErrorString(e));
         std::exit(1);
     }
     if (stream == nullptr) cudaDeviceSynchronize();

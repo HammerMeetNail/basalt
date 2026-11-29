@@ -77,14 +77,30 @@ int main() {
     in.engine_context = 8192;
     in.speeds = speeds(120, 130, 125);
     in.suggested = {"--pool-workers 8 (52 us/expert, best 51 us)"};
-    in.config = "--peer-device 1";
+    in.config = "--gpu 0,1";
     const std::string rep = format_report(in);
     CHECK(rep.find("  5090 1542 GB/s | 5060 Ti 390 GB/s | PCIe 28.9 GB/s | RAM 56 GB/s\n") != std::string::npos);
     CHECK(rep.find("  experts 5090 9460 / 5060 Ti 5704 / RAM rest | KV int8 | ctx 8k\n") != std::string::npos);
     CHECK(rep.find("  decode cold  prose 125 conv 120 struct 130 tok/s (measured)\n") != std::string::npos);
     CHECK(rep.find("warm") == std::string::npos && rep.find("PASS") == std::string::npos && rep.find("predicted") == std::string::npos);
-    CHECK(rep.find("  suggested: --pool-workers 8 (52 us/expert, best 51 us)\n  config: --peer-device 1\n") != std::string::npos);
+    CHECK(rep.find("  suggested: --pool-workers 8 (52 us/expert, best 51 us)\n  config: --gpu 0,1\n") != std::string::npos);
     CHECK(rep.find(kProbeDisclaimer) != std::string::npos);
+    CHECK(rep.find("adapt test") == std::string::npos);   // not run: no line
+    in.adapt_line = "1/96/0.85 250 252 tok/s (band 1.0%)";
+    CHECK(format_report(in).find("tok/s (measured)\n  adapt test  1/96/0.85 250 252 tok/s (band 1.0%)\n  suggested:") !=
+          std::string::npos);
+
+    // the config line names the cards as given, not as the engine sees them
+    {
+        const std::vector<std::string> a = {"--model", "m.basalt", "--gpu", "0", "--kv", "int8"};
+        CHECK(format_config(a, "1") == "--gpu 1 --kv int8");
+        CHECK(format_config(a, "all") == "--gpu all --kv int8");
+        CHECK(format_config({"--gpu", "0,1", "--spec", "8"}, "0,1") == "--gpu 0,1 --spec 8");
+        CHECK(format_config({"--gpu", "0", "--kv", "int8"}, "0") == "--gpu 0 --kv int8");
+        // only the user's settings: swaps and context appear when given, and nothing is added when not
+        CHECK(format_config({"--model", "m", "--kv", "int8"}, "") == "--kv int8");
+        CHECK(format_config({"--adapt-swaps", "32", "--max-context", "8192"}, "") == "--adapt-swaps 32 --max-context 8192");
+    }
 
     if (failures) return 1;
     std::printf("probe_report_test: ok\n");

@@ -10,20 +10,14 @@
 // wrong and buy nothing.  What is kept is the part that matters: `head`/`done` are single fetch_add counters, one
 // claim per worker, no lock.
 //
-// THE COMPLETION PROTOCOL, because this is where a pool usually goes wrong.  `run()` waits for `done == n` AND for
-// every worker to PARK.  Waiting only for `done` is not enough: a worker can still be inside the drain loop after its
-// last `done` increment, and the host resetting `head` underneath it would let that worker claim a job from the NEXT
-// batch before the next batch has been published.
-//
-// **AND `parked` IS NOT ENOUGH EITHER.**  A worker that went to sleep (after `kSpinBeforeSleep`) is still counted as
-// parked when it wakes, so for a moment after it has seen a new epoch the host believes it is idle.  When most experts
-// are in VRAM the workers sleep in the middle of a request, tiny batches finish before a sleeper is awake, and that
-// moment comes round constantly: a late worker could claim from the NEXT batch while the host was still writing it,
-// run a job twice, or add to `done` after the host had reset it - and `done != n` then never ended, with the GPU
-// waiting on the pool forever.  So every claim carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a
-// claim is a CAS that only succeeds for the epoch the worker woke for, and a late worker's claim simply fails.  A
-// claim that succeeds belongs to the current batch, whose description the host cannot change until that job's `done`
-// has landed.
+// THE COMPLETION PROTOCOL, because this is where a pool usually goes wrong.  `run()` returns once `done == n`; it
+// does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
+// carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the
+// epoch the worker woke for, and a late worker's claim simply fails.  A worker still in the drain loop of a finished
+// batch, or one that wakes late from a sleep, touches nothing of the batch until a claim succeeds, and a claim that
+// succeeds belongs to the current batch, whose description the host cannot change until that job's `done` has
+// landed.  So a batch ends with its last job, not with its slowest worker's return to the park: a worker the OS
+// has descheduled between two claims holds up nobody.
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
@@ -41,16 +35,6 @@
 #include <vector>
 
 namespace basalt::kernels::cpu {
-
-/// One expert evaluation.  `act` is SHARED and read-only across the whole batch - that sharing is the point
-/// of `s2_expert_vnni_q` and it is what saves 480 redundant activation conversions per token.
-struct ExpertJob {
-    const uint8_t* blob = nullptr;   ///< one 1,382,400-byte expert
-    const ActQ* act = nullptr;       ///< the layer's quantized activation, shared
-    float* out = nullptr;            ///< H floats, written by exactly one worker
-    float weight = 1.0f;             ///< the router weight; applied by the HOST, not here
-    int slot = -1;                   ///< the job's index, for diagnostics
-};
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -77,9 +61,19 @@ using platform::detect_cpu_topology;
 /// `skip_first` drops the first core, which is reserved for the host loop.
 std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity = PoolAffinity::All);
 
+/// The pool's worker count when the operator gave none: every physical core the affinity allows, except that a hybrid CPU
+/// (`Auto` or `P-cores`) takes its P-cores less the host thread and then half its E-cores, and a cgroup CPU quota caps the
+/// workers and the host thread together.  A pure function of the machine's counts, so a model sizes its pool without the
+/// program layer.
+int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity);
+/// The start-up worker count: `given` when positive (--pool-workers), else auto_pool_workers over this machine's topology
+/// and cgroup quota, with the auto affinity unless the operator gave p-cores or all.  It holds whatever the quant and the
+/// cards, so no model decides it.
+int start_pool_workers(int given, bool affinity_given, PoolAffinity affinity);
+
 class ExpertPool {
 public:
-    /// `n_workers` is the worker count (at least 1); the caller sizes it (see program/auto_plan).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
+    /// `n_workers` is the worker count (at least 1); the caller sizes it (see auto_pool_workers).  Workers are not pinned (the OS places them) and each owns one `ExpertScratch`, so nothing in the token path allocates.
     ///
     /// The host thread joins the drain: `run()` claims jobs itself instead of spinning on `done_`, so the pool uses
     /// every core.
@@ -103,30 +97,52 @@ public:
     int e_cores() const { return topo_.e_cores; }
     PoolAffinity affinity() const { return affinity_; }
 
-    /// Publish `n` jobs, then block until every one has been claimed AND every worker has parked.
-    /// `jobs` must outlive the call (it does, and the workers never touch it afterwards).
-    void run(ExpertJob* jobs, int n);
-
-    /// The same outputs as `run`, bitwise, with every expert split by rows across all threads (gate/up rows, then the
-    /// intermediate's quantization, then down rows).  With fewer experts than threads - the case once the VRAM tier
-    /// takes half of them - `run` leaves cores idle and each expert streams at one core's bandwidth; this streams every
-    /// expert at all of them.  At most `kMaxSplit` experts.
-    void run_split(ExpertJob* jobs, int n);
-    static constexpr int kMaxSplit = 16;
-    /// `run_split` for multi-token jobs (at most `kMaxSplitMulti`); the rows of each expert are read once for all of
-    /// its tokens.
-    void run_split_multi(ExpertJobMulti* jobs, int n);
-    /// the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
+    /// A native pack's layer (ggml-cpu arithmetic, `nact` activations): every expert split by rows across all threads.
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    /// run_split_multi_native in two halves: start publishes the layer's batch, which the workers take while the caller
+    /// does other work; finish joins them and returns once every part is done. A layer of more than kMaxSplitMulti
+    /// experts runs whole in start. `jobs` and their buffers stay untouched until finish returns.
+    void start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
+    void finish_split_multi_native();
+
+    /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
+    /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
+    /// tasks of its own group's range first and then the others', so what a group read into its L3 before the batch
+    /// (warming the same ranges between batches) is read from there. A down task whose expert's gate/up rows are not done
+    /// runs gate/up tasks of any group meanwhile, so no group waits on another group's unclaimed work. False, with
+    /// nothing changed, unless 2..kMaxGroups groups and at least as many workers (and on Windows).
+    bool split_by_groups(const std::vector<std::vector<int>>& groups);
+    static constexpr int kMaxGroups = 4;
+    int groups() const { return n_groups_; }
+    /// The group of the processor the calling thread runs on (0 without split_by_groups).
+    int group_here() const;
+    /// Warming (with split_by_groups): byte ranges read into the caches of the group that computes them, by the parked
+    /// workers, until the next batch. warm_clear empties the list, warm_expert adds each group's rows of an expert's blob
+    /// (its gate and up rows, then its down rows: the way a batch reads them), warm_start runs the list (again after a
+    /// batch: on from where it stopped), warm_stop ends the work. One thread drives them, the one that runs the batches.
+    void warm_clear();
+    void warm_expert(const NativeFmt& f, const uint8_t* blob);
+    void warm_start();
+    void warm_stop() { idle_stop(); }
+    /// Rows [lo, hi) of `rows` that group g of `groups` takes.
+    static void group_rows(int g, int groups, int rows, int& lo, int& hi) {
+        lo = (int) ((int64_t) rows * g / groups);
+        hi = (int) ((int64_t) rows * (g + 1) / groups);
+    }
     static constexpr int kMaxSplitMulti = 96;
+    /// Row-range tasks per thread in each phase of the multi-token paths.  The cores differ in speed, so a thread
+    /// that finishes early claims another: the more and smaller the tasks, the shorter the wait for the slowest one
+    /// at the end of a phase, until the claim traffic and the short streams cost more than the tail they remove.
+    static constexpr int kTasksPerThread = 12;
+    static constexpr int kTasksPerThreadAvx2 = 8;   // the native multi-token path on AVX2
     /// Work for the parked workers between batches (not the host thread): `fn(ctx, worker, workers, stop)` runs once
     /// per worker index and must return soon after `stop` reads true.  Returns at once.  The next batch, `idle_stop`
-    /// or the destructor raises `stop` and waits for the workers to park, so the work never overlaps a batch; it must
-    /// not write anything a batch reads.
+    /// or the destructor raises `stop`, ends the claims and waits for every claimed job to return, so the work never
+    /// overlaps a batch; it must not write anything a batch reads.
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx);
     void idle_stop();
-    /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
+    /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
 
@@ -135,61 +151,67 @@ public:
     /// contention being measured.
     long long pauses() const { return 0; }
 
-    /// **WHERE `run()` SPENDS ITS TIME, in milliseconds accumulated over its lifetime.**  Three phases per layer - wait
-    /// for every worker to be parked, wait for the drain, wait for them to re-park - reported apart, because a pool
-    /// that is slow at the WORK and one that is slow at the SYNCHRONISATION need opposite fixes: the first is a kernel
-    /// problem and the second is a barrier problem.
-    ///
-    /// Only the host thread touches these, in `run()`, so they need no atomics.
-    void phase_ms(double& wait_park, double& drain, double& repark) const {
-        wait_park = ms_wait_park_;
-        drain = ms_drain_;
-        repark = ms_repark_;
-    }
-
-    /// **A PARKED WORKER SPINS FOR THIS LONG, THEN SLEEPS.**  The park is a `_mm_pause` spin because a layer's batches
-    /// are microseconds apart and a wake-up from the OS costs more than that.  But a spin that never ends keeps every
-    /// worker's core at 100% while the engine waits for a request.  Between requests the workers block on `sleep_cv_`.
+    /// **A PARKED WORKER WAITS THIS LONG, THEN SLEEPS.**  The park spins (see `kYieldEvery`) because a layer's
+    /// batches are microseconds apart and a wake-up from the OS costs more than that.  But a wait that never ends
+    /// keeps every worker's core at 100% while the engine waits for a request.  Between requests the workers block on
+    /// `sleep_cv_`.
     /// NOT only between requests: with most experts in VRAM many layers have no CPU work, so the workers also sleep
     /// mid-request - which the claim protocol above must survive.
     static constexpr std::chrono::milliseconds kSpinBeforeSleep{20};
+    /// A parked worker pauses, and yields its core once every this long until the next batch or the sleep: a thread
+    /// the OS queued behind it (a worker taken off this core in the middle of its task when the threads outnumber the
+    /// cores, or another program's) waits at most this long.  With nothing else runnable the yield returns at once.
+    /// Between the yields the spin makes no system call: one per check would draw power the cores still working lack.
+    static constexpr std::chrono::microseconds kYieldEvery{50};
     /// A pool wait that sees no completion for this long is a bug; the engine stops with a message instead of
     /// spinning forever, and the server starts it again.
     static constexpr std::chrono::seconds kStall{60};
 
 private:
     void worker(int id);
-    void drain(int id, ExpertScratch& scratch, uint32_t epoch);
+    void drain(int id, uint32_t epoch);
     void run_phase(int mode, int n_tasks);
+    /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
+    /// quantization, and the down projection into the job's outputs.
+    void native_gu_range(int e, int r0, int r1);
+    void native_quantize(int e);
+    /// A down part that finds its expert's intermediate not yet quantized: prefetch its `bytes` of down rows at `p`
+    /// while the gate/up parts finish, stopping early once they have.
+    void prefetch_until_ready(int e, const uint8_t* p, size_t bytes) const;
+    void native_down_range(int e, int r0, int r1);
     /// Claim the next job of batch `epoch`, or -1 (that batch is exhausted, or it is not the current one).
     int claim(uint32_t epoch);
+    /// claim() on `head`, and only an index below `limit`.
+    static int claim_from(std::atomic<uint64_t>& head, uint32_t epoch, uint32_t limit);
+    /// The grouped native batch (mode 9): `id` >= 0 a worker, -1 the host thread.
+    void drain_groups(int id, uint32_t epoch);
+    /// Task i of group g's list: its gate/up parts of every expert, then its down parts.
+    void run_group_task(int g, int i, uint32_t epoch);
+    /// Before a down part of expert e: gate/up tasks of any group until e's intermediate is ready, then its `down_bytes`
+    /// of down rows at `down` into the cache (prefetch_until_ready).
+    void help_until_ready(int e, uint32_t epoch, const uint8_t* down, size_t down_bytes);
     /// Publish the batch whose description the caller has just written: reset `done`, then `head`, then the epoch.
     uint32_t begin_batch(int n);
     /// The host's waits, bounded by `kStall`.
     void wait_parked(const char* what);
     void wait_done(int n);
+    /// The wait of a fused batch's down part for its expert's quantized intermediate, bounded the same way.
+    void wait_ready(int e);
+    /// After a stall was logged: release the GPU's waits, then stop the process.
+    [[noreturn]] static void stalled();
     /// Bump `epoch_`, and wake the workers that went to sleep.  Every publish goes through here.
     void publish();
 
     int n_ = 0;
     /// Workers with id < active_ take work; written only while every worker is parked, before the next publish.
     std::atomic<int> active_{0};
-    ExpertJob* jobs_ = nullptr;
-    int njobs_ = 0;
-    /// The host's own scratch .  A separate object rather than a share of `scratch_[i]`,
-    /// because a worker may own any index and the two must not be able to collide.
-    ExpertScratch host_scratch_;
-    // `run()`'s three phases, accumulated.  Host-thread only; see `phase_ms`.
-    double ms_wait_park_ = 0.0;
-    double ms_drain_ = 0.0;
-    double ms_repark_ = 0.0;
     // ---- EACH ATOMIC GETS ITS OWN CACHE LINE.
     //
-    // `head_`, `done_`, `parked_` and `epoch_` are the four that workers and the host actually contend on; sharing a
-    // cache line they would invalidate each other on every access.  The line the host must WRITE to publish work
-    // (`epoch_`) and READ to confirm the workers are parked (`parked_`) must not be hammered by the very threads
-    // waiting for it, so the parked spin carries no counter (a locked read-modify-write per iteration) and
-    // `alignas(64)` stops the four sharing.
+    // `head_`, `done_`, `parked_` and `epoch_` are the four that workers and the host contend on; sharing a cache
+    // line they would invalidate each other on every access.  The line the host must WRITE to publish work
+    // (`epoch_`) must not be hammered by the very threads waiting for it, so the parked spin carries no counter (a
+    // locked read-modify-write per iteration) and `alignas(64)` stops the four sharing.  `parked_` is read only by
+    // `set_active_workers` and the diagnostics.
     // Diagnostics: each worker's state (kParked, kSleeping, kBetween, or the job it runs) and the host's (kIdle,
     // kWaitParked, kWaitDone, or its job), printed by the serve watchdog through `diag`
     static constexpr int32_t kParked = -1, kSleeping = -2, kBetween = -3, kIdle = -10, kWaitParked = -11,
@@ -209,30 +231,59 @@ private:
     std::condition_variable sleep_cv_;
     std::chrono::microseconds spin_before_sleep_{kSpinBeforeSleep};
     std::vector<std::thread> threads_;
-    std::vector<ExpertScratch> scratch_;   // one per worker: no allocation, no false sharing of the hot data
     // idle work (mode 7): one job per worker index
     IdleFn idle_fn_ = nullptr;
     void* idle_ctx_ = nullptr;
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
-    // run_split state: mode 0 = whole experts, 1 = gate/up row parts, 2 = down row parts
-    int mode_ = 0;
-    int parts_a_ = 1, parts_b_ = 1;
-    struct SplitBuf {
-        alignas(64) float ff[FF];
-        ActQ a2;
-    };
-    std::vector<SplitBuf> split_;
-    // run_split_multi state: mode 3 = gate/up row parts, 4 = down row parts
+    int njobs_ = 0;
+    int mode_ = 0;   // 7 idle work, 8 the native batch
     ExpertJobMulti* mjobs_ = nullptr;
-    int64_t mrows_ = 0;   // rows of the current multi phase across all its experts (n * FF, then n * H)
-    int mtasks_ = 1;   // equal row ranges the phase is cut into
     struct SplitBufMulti {
-        alignas(64) float ff[MAXT][FF];
+        alignas(64) float ff[MAXT][kNativeMaxFF];
         ActQ a2[MAXT];
         alignas(64) uint8_t hq[MAXT][kNativeHBytes];   // native down activations
     };
     const NativeFmt* nfmt_ = nullptr;
+    // run_split_multi_native's one batch per layer (mode 8): per expert, the gate/up parts left to do and whether its
+    // intermediate is quantized
+    struct alignas(64) FusedExpert {
+        std::atomic<int> gu_left{0};
+        std::atomic<int> ready{0};
+    };
+    std::unique_ptr<FusedExpert[]> fused_;
+    // split_by_groups: the groups, each worker's, each logical processor's (-1: none), and per group the head of its
+    // task list (epoch << 32 | tasks << 16 | next index); the gate/up and down parts per expert in each list
+    int n_groups_ = 0;
+    std::vector<int> worker_group_, cpu_group_;
+    struct alignas(64) GroupHead {
+        std::atomic<uint64_t> h{0};
+    };
+    GroupHead ghead_[kMaxGroups];
+    int group_gu_parts_ = 1, group_d_parts_ = 1, group_tail_ = 1;
+    /// part_row over `rows` rows with `tail` quarter-size parts at the end.
+    static int part_row_tail(int part, int parts, int rows, int tail);
+    // warming: per group its byte spans in the order they are read and the next one to claim
+    struct WarmSpan {
+        const uint8_t* p;
+        uint32_t n;
+    };
+    std::vector<WarmSpan> warm_[kMaxGroups];
+    std::atomic<int> warm_next_[kMaxGroups] = {};
+    mutable std::atomic<uint64_t> warm_sink_{0};
+    static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
+    int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
+    /// `fused_tail_` quarter-size ones.
+    int part_row(int part, int parts, int rows) const;
+    /// Sets up one batch of at most kMaxSplitMulti experts: its parts per expert; the tasks it makes and the gate/up
+    /// share of its bytes.
+    int split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int n, double& gu_share);
+    // a started batch: its epoch, tasks (0: none), experts, gate/up share and start
+    uint32_t pend_epoch_ = 0;
+    int pend_tasks_ = 0, pend_n_ = 0;
+    double pend_gu_share_ = 0;
+    std::chrono::steady_clock::time_point pend_t0_{};
     std::vector<SplitBufMulti> split_multi_;
     PoolAffinity affinity_ = PoolAffinity::All;
     CpuTopology topo_;

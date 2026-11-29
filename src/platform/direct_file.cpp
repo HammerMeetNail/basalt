@@ -3,12 +3,13 @@
 
 #include "basalt/platform/file.hpp"
 
-#include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -59,10 +60,11 @@ struct Pending {
     uint64_t tag;
 };
 
-/// The number of issuing threads, clamped to 1..64. On Linux each thread does one blocking pread, so the thread
-/// count is the queue depth. On Windows a read stays in flight after its issuing thread moves on, so the count
-/// only bounds how fast the submitted queue reaches the drive; the depth itself is what the caller queued.
-int io_threads(int dflt) { return std::clamp(dflt, 1, 64); }
+bool valid_workers(int workers, std::string& err) {
+    if (workers >= 0 && workers <= 256) return true;
+    err = "DirectFile: workers must be 0 (default) or 1..256";
+    return false;
+}
 }  // namespace
 
 #if defined(_WIN32)
@@ -85,6 +87,7 @@ constexpr ULONG_PTR NUDGE_KEY = 2;
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
+    bool no_buffering = false;          // opened with FILE_FLAG_NO_BUFFERING
     HANDLE port = nullptr;
     uint64_t size = 0;
     std::mutex mu;                      // guards everything below
@@ -152,8 +155,12 @@ struct DirectFile::Impl {
             DWORD bytes = 0;
             ULONG_PTR key = 0;
             OVERLAPPED* ov = nullptr;
-            if (!GetQueuedCompletionStatus(port, &bytes, &key, &ov, INFINITE)) return;
-            if (ov == nullptr) continue;   // a posted wake or nudge: it carries no request
+            const BOOL ok = GetQueuedCompletionStatus(port, &bytes, &key, &ov, INFINITE);
+            // A cancelled/failed read still supplies its OVERLAPPED and must be reaped before buffers are freed.
+            if (ov == nullptr) {
+                if (!ok) return;
+                continue;
+            }
             std::lock_guard<std::mutex> lk(mu);
             free_reqs.push_back((Req*) ov);
             --inflight;
@@ -192,16 +199,25 @@ DirectFile::~DirectFile() {
     delete impl_;
 }
 
-bool DirectFile::open(const std::string& path, std::string& err) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
     close();
-    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
+    if (!valid_workers(workers, err)) return false;
+    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM. It is left out for
+    // a file mapped elsewhere: while a file has a mapped view or cached reads, NTFS completes its unbuffered reads one
+    // at a time, and its cached reads still run side by side.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
-    impl_->file = CreateFileW(to_wide(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    const DWORD buffering = mapped_elsewhere ? 0 : FILE_FLAG_NO_BUFFERING;
+    impl_->no_buffering = buffering != 0;
+    impl_->file = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              buffering | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
         err = "DirectFile: cannot open " + path + " (error " + std::to_string(GetLastError()) + ")";
         return false;
     }
+    return finish_open(path, err, workers);
+}
+
+bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(impl_->file, &sz)) {
         err = "DirectFile: cannot size " + path;
@@ -215,8 +231,15 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    const int n = io_threads(16);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
+    const int n = workers == 0 ? 16 : workers;
+    try {
+        impl_->pool.reserve(n);
+        for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
+    } catch (const std::exception& e) {
+        close();
+        err = "DirectFile: cannot start issuing threads: " + std::string(e.what());
+        return false;
+    }
     return true;
 }
 
@@ -235,6 +258,7 @@ void DirectFile::close() {
 }
 
 bool DirectFile::is_open() const { return impl_->file != INVALID_HANDLE_VALUE; }
+bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
@@ -317,6 +341,7 @@ void DirectFile::wake() {
 // count is the queue depth).
 struct DirectFile::Impl {
     int fd = -1;
+    bool no_buffering = false;
     uint64_t size = 0;
     std::mutex mu;
     std::condition_variable cv_work, cv_done;
@@ -333,10 +358,26 @@ struct DirectFile::Impl {
             const Pending p = queue.front();
             queue.pop_front();
             lk.unlock();
-            const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
+            uint32_t total = 0;
+            bool ok = true;
+            auto* dst = static_cast<uint8_t*>(p.buffer);
+            while (total < p.length) {
+                const ssize_t got = pread(fd, dst + total, p.length - total, (off_t) (p.offset + total));
+                if (got < 0) {
+                    if (errno == EINTR) continue;
+                    ok = false;
+                    total = 0;
+                    break;
+                }
+                if (got == 0) break;   // end of file
+                total += (uint32_t) got;
+                if (no_buffering && (total % DirectFile::alignment()) != 0) break;   // unaligned short O_DIRECT read is EOF
+            }
             lk.lock();
-            done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
-            cv_done.notify_all();
+            // only a waiter that found the list empty is blocked, so only the first completion needs to wake it
+            const bool was_empty = done.empty();
+            done.push_back(Completion{p.tag, total, ok});
+            if (was_empty) cv_done.notify_all();
         }
     }
 
@@ -355,15 +396,40 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err) {
+bool DirectFile::open(const std::string& path, std::string& err, int workers, bool mapped_elsewhere) {
     close();
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-    if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
+    if (!valid_workers(workers, err)) return false;
+    (void) mapped_elsewhere;   // a mapping of the file does not hold up O_DIRECT reads of it here
+    impl_->no_buffering = true;
+    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT | O_CLOEXEC);
+    if (impl_->fd < 0 && errno == EINVAL) {
+        // File systems without O_DIRECT (such as tmpfs, FUSE, or some ZFS/overlayfs mounts) return EINVAL: fall back
+        // to buffered reads and report bypasses_cache() == false.
+        impl_->no_buffering = false;
+        impl_->fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    }
+    if (impl_->fd < 0) {
+        impl_->no_buffering = false;
+        err = "DirectFile: cannot open " + path;
+        return false;
+    }
+    return finish_open(path, err, workers);
+}
+
+bool DirectFile::finish_open(const std::string& path, std::string& err, int workers) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
-    const int n = io_threads(16);
-    for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
+    // one blocking read per thread: a drive serves random pages at its full rate only with a deep queue
+    const int n = workers == 0 ? 256 : workers;
+    try {
+        impl_->pool.reserve(n);
+        for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
+    } catch (const std::exception& e) {
+        close();
+        err = "DirectFile: cannot start issuing threads: " + std::string(e.what());
+        return false;
+    }
     return true;
 }
 
@@ -371,15 +437,18 @@ void DirectFile::close() {
     impl_->stop_pool();
     if (impl_->fd >= 0) ::close(impl_->fd);
     impl_->fd = -1;
+    impl_->no_buffering = false;
     impl_->size = 0;
     impl_->done.clear();
     impl_->queue.clear();
 }
 
 bool DirectFile::is_open() const { return impl_->fd >= 0; }
+bool DirectFile::bypasses_cache() const { return is_open() && impl_->no_buffering; }
 uint64_t DirectFile::size() const { return impl_->size; }
 
 bool DirectFile::submit(uint64_t offset, void* buffer, uint32_t length, uint64_t tag, std::string& err) {
+    if (!is_open()) { err = "DirectFile: not open"; return false; }
     if (offset % alignment() || length % alignment() || ((uintptr_t) buffer) % alignment() || length == 0) {
         err = "DirectFile: unaligned request";
         return false;
@@ -399,6 +468,7 @@ void DirectFile::wake() {
 }
 
 int DirectFile::wait(Completion* out, int max, int timeout_ms) {
+    if (max <= 0 || !is_open()) return 0;
     std::unique_lock<std::mutex> lk(impl_->mu);
     if (impl_->done.empty() && timeout_ms != 0) {
         auto ready = [&] { return !impl_->done.empty(); };

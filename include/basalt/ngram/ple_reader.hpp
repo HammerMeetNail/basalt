@@ -1,15 +1,17 @@
 // include/basalt/ngram/ple_reader.hpp - the n-gram table read straight from the SSD.
 //
-// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in RAM: every row comes from an
-// unbuffered 4 KiB read (platform::DirectFile). A token needs 16 rows on 16 different pages, and all 16 depend
+// The table is 320,001,536 rows of 90 bytes (IQ4_NL, 26.8 GiB) or 160 (FP8 E4M3, 51.2 GB) and is never held in the
+// process's memory: every row comes from a 4 KiB read (platform::DirectFile, opened as a file mapped elsewhere, since
+// the table is a section of the model file). A token needs 16 rows on 16 different pages, and all 16 depend
 // on the token itself, so the only time to hide them is the embedding plus layer 0. Hence the split API:
 //
 //     Ticket t = reader.issue(rows, n, out_raw);    // as soon as the token id is known
 //     ...                                           // embedding, layer 0
 //     reader.collect(t);                            // before layer 1 reads the rows
 //
-// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, sorted by offset and
-// kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk computes.
+// `issue` also serves prefill: pass all 16 x N rows of a chunk; pages are deduplicated, read one page per request
+// in a scattered order and kept at most `max_inflight` deep, so a chunk's reads can run while the previous chunk
+// computes.
 //
 // THE ROW CACHE IS NOT THE TABLE. It keeps rows this process has already fetched (90 bytes each, bounded,
 // clock eviction). Within one long prompt a fraction of rows recur. Capacity 0 disables it.
@@ -59,9 +61,21 @@ public:
     /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
               uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+    /// Opens the table through a read-only memory map (`--ple-io ram`) instead of unbuffered SSD reads. With `lock`
+    /// true, calls `lock_ram()` immediately; with `lock` false, maps the range so callers can account for `ram_bytes()`
+    /// while sizing other host tiers and call `lock_ram()` afterwards. `issue` copies straight from the map.
+    bool open_ram(const std::string& path, uint64_t table_offset, uint64_t n_rows, std::string& err,
+                  uint32_t row_bytes = ROW_BYTES, bool lock = true);
+    /// Locks every page of the RAM-mapped table via `platform::lock_view` (reporting progress under `ngram`), and
+    /// touches any remaining pages into the OS page cache if locking is refused or incomplete. No-op in direct mode.
+    void lock_ram();
     uint32_t row_bytes() const;
     void close();
     bool is_open() const;
+    /// Whether `lock_ram` locked every page of the table in RAM. False in direct mode or when locking was incomplete.
+    bool locked() const;
+    /// Table bytes held in RAM by `open_ram` (0 in direct mode or when closed).
+    uint64_t ram_bytes() const;
 
     /// Start fetching `n` rows; row i's raw bytes land at `out_raw + row_bytes * i`. `out_raw` must stay valid
     /// until `collect` returns. Out-of-range rows produce zero bytes (the mmap path's behaviour).
@@ -71,14 +85,18 @@ public:
     bool collect(Ticket t, std::string& err);
 
     /// Keep the SSD awake while the table is in use (call after `open`): when no read has
-    /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`.
-    /// Some SSDs drop into a power state after ~250 ms without a command and stall the next reads 50-150 ms
-    ///, which in
+    /// gone out for `period_ms`, the worker reads one page of the table, until `window_s` after the last `issue`
+    /// (after this call when there has been none).
+    /// Some SSDs drop into a low-power state after a short idle time and stall the next reads, which in
     /// decode happens after a few rounds whose rows all came from the row cache. 0 turns it off (the reader's
     /// default; generate turns it on, see SSD_KEEPALIVE). A keep-alive read that fails turns it off.
     void set_keepalive(double period_ms, double window_s);
 
-    /// Fault injection for tests and for the plan's P2 exit check: every read completes no earlier than
+    /// Starts the keep-alive window again from now (no effect when it is off), so a long load that outlasted
+    /// the window from `set_keepalive` still finds the SSD awake at the first request.
+    void rearm_keepalive();
+
+    /// Fault injection for tests: every read completes no earlier than
     /// `delay_us` after it was issued. 0 disables.
     void set_injected_delay_us(double delay_us);
 
