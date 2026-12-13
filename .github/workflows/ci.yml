@@ -11,16 +11,8 @@ on:
       - "**.md"
       - "tools/check_benchmarks.py"
       - ".github/workflows/community.yml"
-  push:
-    branches: [main]
-    paths-ignore:
-      - "docs/**"
-      - "**.md"
-      - "tools/check_benchmarks.py"
-      - ".github/workflows/community.yml"
+  # This fork runs CI on pull requests only: no runs on pushes to main and no daily schedule.
   workflow_dispatch:
-  schedule:
-    - cron: "17 5 * * *"   # keeps the compiler caches from expiring
 
 permissions:
   contents: read

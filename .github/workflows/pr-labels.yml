@@ -3,9 +3,6 @@ name: pr-labels
 on:
   pull_request_target:
     types: [opened, synchronize, reopened, edited]
-  # Main moving can make any open PR conflict; a sweep every half hour labels those (GitHub has computed mergeable by then).
-  schedule:
-    - cron: "17,47 * * * *"
   workflow_dispatch:
 
 permissions:
